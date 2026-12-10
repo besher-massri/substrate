@@ -29,6 +29,8 @@ import (
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/kata"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/ocispec"
+	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/sizing"
 )
 
 // Limits the guest can never satisfy must be rejected before the containers
@@ -201,9 +203,83 @@ func TestVolumeSubtreePathsMatchTheGuestShare(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: Rel(host): %v", name, err)
 		}
-		guestRel := strings.TrimPrefix(tc.guest, ocispec.GuestSharedDir+"/")
-		if hostRel != guestRel {
+		if guestRel := strings.TrimPrefix(tc.guest, ocispec.GuestSharedDir+"/"); hostRel != guestRel {
 			t.Errorf("%s: host-relative path %q != guest-relative path %q; find-paths would re-open the wrong file", name, hostRel, guestRel)
 		}
 	}
+}
+
+// An opt-in CFS burst floor must not cause checkResourceEnvelope to reject
+// multi-container sub-core actors or >1000m floors, while still rejecting
+// containers whose declared limits genuinely exceed the guest vCPU ceiling.
+func TestCheckResourceEnvelope_BurstFloorMultiContainerAndAboveOneCore(t *testing.T) {
+	buildCtr := func(name string, cpuMillis int64) actorContainer {
+		c := &ateworkerpb.Container{
+			Name: name,
+			ContainerSpec: &ateworkerpb.ContainerSpec{
+				Resources: &ateworkerpb.ResourceRequirements{
+					Limits: &ateworkerpb.Resources{CpuMillicores: cpuMillis},
+				},
+			},
+		}
+		spec := ocispec.Build(ocispec.Options{
+			ActorUID:  "uid-burst",
+			ActorDirs: &ateworkerpb.ActorDirs{},
+			Container: c,
+		})
+		return actorContainer{
+			name:              name,
+			spec:              spec,
+			declaredCPUMillis: cpuMillis,
+		}
+	}
+
+	t.Run("multi-container sub-core with 1000m burst floor passes", func(t *testing.T) {
+		t.Setenv(sizing.EnvEnableActorCPUBurstFloor, "true")
+		t.Setenv(sizing.EnvActorCPULimitFloor, "")
+
+		ctrs := []actorContainer{buildCtr("app", 250), buildCtr("sidecar", 250)}
+		env := guestEnvelope{memMiB: 512, vcpus: 1}
+		if err := checkResourceEnvelope(ctrs, env); err != nil {
+			t.Fatalf("checkResourceEnvelope() = %v, want nil for 250m+250m on 1 vCPU with burst floor", err)
+		}
+		clampGuestBurstCPUQuota(ctrs, env)
+		for _, c := range ctrs {
+			if got := *c.spec.Linux.Resources.CPU.Quota; got != 100000 {
+				t.Errorf("container %q quota = %d, want 100000", c.name, got)
+			}
+		}
+	})
+
+	t.Run("burst floor above 1000m passes and clamps guest quota to vcpus", func(t *testing.T) {
+		t.Setenv(sizing.EnvEnableActorCPUBurstFloor, "")
+		t.Setenv(sizing.EnvActorCPULimitFloor, "2000m")
+
+		ctrs := []actorContainer{buildCtr("app", 250)}
+		env := guestEnvelope{memMiB: 512, vcpus: 1}
+		if got := *ctrs[0].spec.Linux.Resources.CPU.Quota; got != 200000 {
+			t.Fatalf("pre-clamp OCI quota = %d, want 200000", got)
+		}
+		if err := checkResourceEnvelope(ctrs, env); err != nil {
+			t.Fatalf("checkResourceEnvelope() = %v, want nil for 250m with 2000m floor", err)
+		}
+		clampGuestBurstCPUQuota(ctrs, env)
+		if got := *ctrs[0].spec.Linux.Resources.CPU.Quota; got != 100000 {
+			t.Errorf("post-clamp OCI quota = %d, want 100000 (1 vCPU)", got)
+		}
+	})
+
+	t.Run("declared multi-container limits exceeding vcpus still rejected", func(t *testing.T) {
+		t.Setenv(sizing.EnvEnableActorCPUBurstFloor, "true")
+		t.Setenv(sizing.EnvActorCPULimitFloor, "")
+
+		ctrs := []actorContainer{buildCtr("app", 600), buildCtr("sidecar", 600)}
+		err := checkResourceEnvelope(ctrs, guestEnvelope{memMiB: 512, vcpus: 1})
+		if err == nil {
+			t.Fatal("checkResourceEnvelope() = nil, want InvalidArgument for 600m+600m on 1 vCPU")
+		}
+		if got := apierror.Code(err); got != codes.InvalidArgument {
+			t.Errorf("code = %v, want InvalidArgument", got)
+		}
+	})
 }

@@ -479,7 +479,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 		return untarErr
 	}
 	tUpper := time.Now()
-	leaf, err := cgroup.OpenActorLeaf(actorUID, p.size.MilliCPU, s.leafMemoryHigh(p.size.MemoryBytes))
+	leaf, err := cgroup.OpenActorLeaf(actorUID, sizing.EffectiveContainerMilliCPU(p.size.MilliCPU), s.leafMemoryHigh(p.size.MemoryBytes))
 	if err != nil {
 		return err
 	}

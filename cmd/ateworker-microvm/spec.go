@@ -80,9 +80,15 @@ func checkResourceEnvelope(ctrs []actorContainer, env guestEnvelope) error {
 			}
 			totalBytes += limit
 		}
-		millis, err := cpuLimitMillis(c.name, r.CPU)
-		if err != nil {
-			return err
+		var millis int64
+		if c.declaredCPUMillis > 0 {
+			millis = c.declaredCPUMillis
+		} else {
+			var err error
+			millis, err = cpuLimitMillis(c.name, r.CPU)
+			if err != nil {
+				return err
+			}
 		}
 		if millis > guestMillis {
 			return apierror.InvalidArgument(
@@ -103,6 +109,35 @@ func checkResourceEnvelope(ctrs []actorContainer, env guestEnvelope) error {
 			totalMillis, env.vcpus, env.cpuRemedy())
 	}
 	return nil
+}
+
+// clampGuestBurstCPUQuota caps any container OCI CPU quota that an opt-in
+// host burst floor raised above the guest's vCPU ceiling back to env.vcpus,
+// keeping the guest spec within what the VM can schedule while the host actor
+// cgroup retains the full burst floor.
+func clampGuestBurstCPUQuota(ctrs []actorContainer, env guestEnvelope) {
+	guestMillis := int64(env.vcpus) * 1000
+	if guestMillis <= 0 {
+		return
+	}
+	for _, c := range ctrs {
+		if c.declaredCPUMillis <= 0 || c.spec == nil || c.spec.Linux == nil || c.spec.Linux.Resources == nil || c.spec.Linux.Resources.CPU == nil {
+			continue
+		}
+		cpu := c.spec.Linux.Resources.CPU
+		if cpu.Quota == nil || *cpu.Quota <= 0 {
+			continue
+		}
+		period := int64(kata.DefaultCPUPeriodUS)
+		if cpu.Period != nil && *cpu.Period > 0 && *cpu.Period <= math.MaxInt64 {
+			period = int64(*cpu.Period)
+		}
+		maxQuota := guestMillis * period / 1000
+		if *cpu.Quota > maxQuota {
+			q := maxQuota
+			cpu.Quota = &q
+		}
+	}
 }
 
 // cpuLimitMillis converts a container's CFS quota back to milli-cores. A quota

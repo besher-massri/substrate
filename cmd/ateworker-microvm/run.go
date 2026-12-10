@@ -201,6 +201,9 @@ type actorContainer struct {
 	bundleRootfs string
 	// spec is the container's OCI spec shaped for micro-VM execution.
 	spec *specs.Spec
+	// declaredCPUMillis is the container's declared CPU limit in millicores
+	// before any opt-in CFS burst floor is applied to spec.Linux.Resources.CPU.
+	declaredCPUMillis int64
 	// imageMounts are the image volumes this container mounts, and where.
 	imageMounts []*ateworkerpb.VolumeMount
 }
@@ -502,12 +505,14 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	// agent. Restore does not repeat this: it resumes a snapshotted VM, and the
 	// template spec is immutable, so an actor's limits were validated when its
 	// golden was built.
-	if err := checkResourceEnvelope(ctrs, guestEnvelope{
+	env := guestEnvelope{
 		memMiB: memMiB,
 		vcpus:  vcpus,
-	}); err != nil {
+	}
+	if err := checkResourceEnvelope(ctrs, env); err != nil {
 		return err
 	}
+	clampGuestBurstCPUQuota(ctrs, env)
 
 	// The overlay mounts below need the upper dir in its final state.
 	upperJoined = true
@@ -519,7 +524,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	// host upper, mounted into the shared dir) + durable-dir and CSI volumes (if any),
 	// and start the ONE virtiofsd that serves them all. CH connects to it at vm.create
 	// and demand-pages for the actor's lifetime, so ateworker owns the process (killed in teardownActor).
-	leaf, err := cgroup.OpenActorLeaf(actorUID, p.size.MilliCPU, s.leafMemoryHigh(p.size.MemoryBytes))
+	leaf, err := cgroup.OpenActorLeaf(actorUID, sizing.EffectiveContainerMilliCPU(p.size.MilliCPU), s.leafMemoryHigh(p.size.MemoryBytes))
 	if err != nil {
 		return err
 	}
@@ -697,12 +702,13 @@ func (s *AteWorkerService) buildActorContainers(actorUID string, actorDirs *atew
 			return nil, fmt.Errorf("while writing guest /etc files for %q: %w", cn, err)
 		}
 		ctrs[i] = actorContainer{
-			name:         cn,
-			id:           ocispec.GuestContainerID(cn),
-			bundle:       bundle,
-			bundleRootfs: bundleRootfs,
-			spec:         spec,
-			imageMounts:  c.GetImageVolumeMounts(),
+			name:              cn,
+			id:                ocispec.GuestContainerID(cn),
+			bundle:            bundle,
+			bundleRootfs:      bundleRootfs,
+			spec:              spec,
+			declaredCPUMillis: c.GetContainerSpec().GetResources().GetLimits().GetCpuMillicores(),
+			imageMounts:       c.GetImageVolumeMounts(),
 		}
 	}
 	return ctrs, nil

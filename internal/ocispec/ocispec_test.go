@@ -26,6 +26,7 @@ import (
 	"go.ate.dev/substrate/internal/imagecache"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/sizing"
 )
 
 // mountFor returns the spec's only mount at destination dest, or fails.
@@ -274,6 +275,18 @@ func TestOCIResources(t *testing.T) {
 	}
 	if *got.CPU.Period != cpuQuotaPeriodUS {
 		t.Errorf("CPU.Period = %d, want cpuQuotaPeriodUS (%d)", *got.CPU.Period, cpuQuotaPeriodUS)
+	}
+}
+
+func TestOCIResources_WithCPUBurstFloor(t *testing.T) {
+	t.Setenv(sizing.EnvEnableActorCPUBurstFloor, "true")
+	got := ociResources(&ateworkerpb.ResourceRequirements{Limits: &ateworkerpb.Resources{CpuMillicores: 250}})
+	if got == nil || got.CPU == nil || got.CPU.Quota == nil || got.CPU.Period == nil {
+		t.Fatalf("ociResources(250m) = %v, want CPU quota and period", got)
+	}
+	if millis := *got.CPU.Quota * 1000 / int64(*got.CPU.Period); millis != sizing.DefaultBurstFloorMilliCPU {
+		t.Errorf("quota/period with burst floor = %dm, want %dm (quota=%d period=%d)",
+			millis, sizing.DefaultBurstFloorMilliCPU, *got.CPU.Quota, *got.CPU.Period)
 	}
 }
 
