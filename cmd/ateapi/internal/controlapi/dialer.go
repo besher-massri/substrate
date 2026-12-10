@@ -101,7 +101,7 @@ func (d *AteletDialer) NodeGone(ctx context.Context, nodeName string) (bool, err
 
 // DefaultAteletConnPoolSize is the default maximum number of pooled atelet
 // gRPC connections kept when idle.
-const DefaultAteletConnPoolSize = 4096
+const DefaultAteletConnPoolSize = 16384
 
 // WithConnPoolSize overrides the maximum number of pooled atelet gRPC
 // connections kept when idle. size must be at least 1.

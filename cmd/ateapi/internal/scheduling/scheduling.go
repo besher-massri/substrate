@@ -23,12 +23,20 @@ import (
 	"math/bits"
 	"math/rand"
 	"sync"
+	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/resources"
 	"k8s.io/apimachinery/pkg/labels"
 )
+
+// recentSlotReleaseWindow bounds how long a newly freed worker slot is treated
+// as recently freed so unpinned placements avoid stealing a slot from a pinned
+// actor in its brief suspend-resume turn gap, without imposing a global total
+// order across older idle slots that would concentrate concurrent callers onto
+// the single oldest timestamp.
+const recentSlotReleaseWindow = 250 * time.Millisecond
 
 // Constraints describes what a worker must satisfy to host an actor.
 type Constraints struct {
@@ -133,6 +141,14 @@ type WorkerSource interface {
 	WorkersByNode(node string) ([]*ateapi.Worker, error)
 }
 
+// workerSlotIdleTracker is an optional interface implemented by caches that
+// record when a worker last had an actor slot released, allowing equal-load
+// ties to avoid immediately reclaiming a slot freed within
+// recentSlotReleaseWindow.
+type workerSlotIdleTracker interface {
+	WorkerLastSlotFreedNano(name string) int64
+}
+
 type scheduler struct {
 	source WorkerSource
 	// intn returns a uniformly distributed random value in [0,n).
@@ -175,8 +191,9 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 	buf := s.pool.Get().(*[]int32)
 	candidates := (*buf)[:0]
 	var (
-		workers      []*ateapi.Worker
-		bestFidelity ateapi.SnapshotFidelity
+		workers       []*ateapi.Worker
+		bestFidelity  ateapi.SnapshotFidelity
+		usedPreferred bool
 	)
 	defer func() {
 		*buf = candidates[:0]
@@ -194,6 +211,7 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 		candidates, bestFidelity = scan(candidates, nodeWorkers, constraints, constraints.PreferredNode, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY)
 		if len(candidates) > 0 {
 			workers = nodeWorkers
+			usedPreferred = true
 		}
 	}
 	if len(candidates) == 0 {
@@ -220,17 +238,37 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 	if len(candidates) == 1 {
 		picked = workers[candidates[0]]
 	} else {
+		var idleTracker workerSlotIdleTracker
+		var nowNano int64
+		if !usedPreferred {
+			if idleTracker, _ = s.source.(workerSlotIdleTracker); idleTracker != nil {
+				nowNano = time.Now().UnixNano()
+			}
+		}
 		i := s.intn(len(candidates))
 		j := s.intn(len(candidates) - 1)
 		if j >= i {
 			j++
 		}
-		a := workers[candidates[i]]
-		b := workers[candidates[j]]
-		picked = a
-		if lessLoaded(b, a) {
-			picked = b
+		best := workers[candidates[i]]
+		bestRecent := isRecentlyFreed(best, idleTracker, nowNano)
+		cand := workers[candidates[j]]
+		candRecent := isRecentlyFreed(cand, idleTracker, nowNano)
+		if lessLoaded(cand, best, candRecent, bestRecent) {
+			best, bestRecent = cand, candRecent
 		}
+		if idleTracker != nil && len(candidates) > 2 {
+			samples := min(8, len(candidates))
+			for k := 2; k < samples; k++ {
+				idx := s.intn(len(candidates))
+				cand = workers[candidates[idx]]
+				candRecent = isRecentlyFreed(cand, idleTracker, nowNano)
+				if lessLoaded(cand, best, candRecent, bestRecent) {
+					best, bestRecent = cand, candRecent
+				}
+			}
+		}
+		picked = best
 	}
 	// Computing Booking once on the picked worker avoids storing it on every
 	// candidate in the loop.
@@ -326,11 +364,23 @@ func doesNotFit(workers []*ateapi.Worker, constraints Constraints) bool {
 	return eligible
 }
 
+// isRecentlyFreed reports whether worker w had an actor slot released within
+// recentSlotReleaseWindow according to tracker.
+func isRecentlyFreed(w *ateapi.Worker, tracker workerSlotIdleTracker, nowNano int64) bool {
+	if tracker == nil {
+		return false
+	}
+	lastFreed := tracker.WorkerLastSlotFreedNano(w.GetMetadata().GetName())
+	return lastFreed > 0 && nowNano-lastFreed < int64(recentSlotReleaseWindow)
+}
+
 // lessLoaded compares dominant utilization, the higher of actor-slot
 // utilization (allocated/capacity) and compute-resource utilization, so either
 // dimension can mark a worker as hot. Ties fall back to actor-slot utilization,
-// then to remaining actor slots.
-func lessLoaded(a, b *ateapi.Worker) bool {
+// then to remaining actor slots, then to preferring slots that were not freed
+// within recentSlotReleaseWindow while keeping uniform random selection within
+// each bucket.
+func lessLoaded(a, b *ateapi.Worker, aRecent, bRecent bool) bool {
 	aAlloc := int64(a.GetStatus().GetAllocated().GetActors())
 	bAlloc := int64(b.GetStatus().GetAllocated().GetActors())
 	// checkRoom admits only workers with allocated < capacity, so capacity >= 1.
@@ -348,7 +398,11 @@ func lessLoaded(a, b *ateapi.Worker) bool {
 		return lhs < rhs
 	}
 
-	return aCap-aAlloc > bCap-bAlloc
+	if aFree, bFree := aCap-aAlloc, bCap-bAlloc; aFree != bFree {
+		return aFree > bFree
+	}
+
+	return !aRecent && bRecent
 }
 
 // workerResourceUtilization returns the highest allocated/capacity ratio across

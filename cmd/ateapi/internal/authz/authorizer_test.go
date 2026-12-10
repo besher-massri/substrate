@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
+	"go.ate.dev/substrate/internal/principal"
 	"google.golang.org/protobuf/testing/protocmp"
 )
 
@@ -104,6 +105,43 @@ func TestContextualTuples(t *testing.T) {
 			got := contextualTuples(tc.object)
 			if diff := cmp.Diff(tc.want, got, protocmp.Transform()); diff != "" {
 				t.Errorf("contextualTuples(%q) mismatch (-want +got):\n%s", tc.object, diff)
+			}
+		})
+	}
+}
+
+func TestCheckContextualFastPath(t *testing.T) {
+	a := &Authorizer{
+		bootstrapOwners: map[string]struct{}{
+			formatUser("owner-1"): {},
+		},
+		systemPrincipals: map[string][]string{
+			formatUser("spiffe://cluster.local/ns/ate-system/sa/atenet-router"):  {RoleIngressRouter},
+			formatUser("spiffe://cluster.local/ns/ate-system/sa/ate-controller"): {RoleController},
+		},
+	}
+
+	tests := []struct {
+		name     string
+		user     string
+		relation string
+		object   string
+		kind     string
+		want     bool
+	}{
+		{"bootstrap owner actor resume", formatUser("owner-1"), RelationCanResume, ActorObject("team-a", "a1"), principal.KindJWT, true},
+		{"bootstrap owner cannot mint actor jwt", formatUser("owner-1"), RelationCanMintActorJWT, ActorObject("team-a", "a1"), principal.KindJWT, false},
+		{"bootstrap owner malformed actor id", formatUser("owner-1"), RelationCanResume, "actor:no-slash", principal.KindJWT, false},
+		{"router mtls actor resume", formatUser("spiffe://cluster.local/ns/ate-system/sa/atenet-router"), RelationCanResume, ActorObject("team-a", "a1"), principal.KindMTLS, true},
+		{"router non-mtls denied fast path", formatUser("spiffe://cluster.local/ns/ate-system/sa/atenet-router"), RelationCanResume, ActorObject("team-a", "a1"), principal.KindJWT, false},
+		{"router cannot suspend actor", formatUser("spiffe://cluster.local/ns/ate-system/sa/atenet-router"), RelationCanSuspend, ActorObject("team-a", "a1"), principal.KindMTLS, false},
+		{"controller mtls worker update", formatUser("spiffe://cluster.local/ns/ate-system/sa/ate-controller"), RelationCanUpdate, WorkerObject("w-1"), principal.KindMTLS, true},
+		{"unknown user denied fast path", formatUser("bob"), RelationCanGet, ActorObject("team-a", "a1"), principal.KindJWT, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := a.checkContextualFastPath(tc.user, tc.relation, tc.object, tc.kind); got != tc.want {
+				t.Errorf("checkContextualFastPath() = %v, want %v", got, tc.want)
 			}
 		})
 	}

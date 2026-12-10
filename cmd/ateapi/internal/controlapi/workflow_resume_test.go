@@ -781,6 +781,67 @@ func TestAssignWorkerAttempt_RetryAfterConflictPicksFreshWorker(t *testing.T) {
 	}
 }
 
+func TestAssignWorkerAttempt_ObservesFullWorkerInStaleCache(t *testing.T) {
+	ctx := context.Background()
+	persistence := newTestPersistence(t)
+	wantRuntime := testSandboxRuntime()
+
+	contested := &ateapi.Worker{
+		Metadata:        &ateapi.ResourceMetadata{Name: testWorkerUID("contested-pod")},
+		WorkerNamespace: "worker-ns",
+		WorkerPool:      "pool",
+		WorkerPod:       "contested-pod",
+		WorkerPodUid:    testWorkerUID("contested-pod"),
+		NodeName:        "node-1",
+		Status: registered(&ateapi.WorkerStatus{
+			State:          ateapi.WorkerState_WORKER_STATE_ACTIVE,
+			Capacity:       &ateapi.WorkerResources{Actors: 1},
+			SandboxClasses: workerSandboxClasses(wantRuntime),
+		}),
+	}
+	storedContested, err := persistence.CreateWorker(ctx, contested)
+	if err != nil {
+		t.Fatalf("CreateWorker(contested-pod): %v", err)
+	}
+
+	// Start a workerCache backed by a static source holding the free version-1
+	// snapshot of contested-pod, with a watch channel that never delivers events.
+	cacheCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	wc := workercache.New(&staticWorkerSource{workers: []*ateapi.Worker{proto.CloneOf(storedContested)}}, time.Hour)
+	if err := wc.Start(cacheCtx); err != nil {
+		t.Fatalf("workercache.Start: %v", err)
+	}
+
+	// Fill contested-pod in persistence (bumping its version with 1 allocated actor).
+	// Because wc uses staticWorkerSource, wc still thinks contested-pod is free.
+	seedAssignment(t, persistence, testWorkerUID("contested-pod"), &ateapi.ActorAssignment{
+		Actor:    &ateapi.ObjectRef{Atespace: "team-a", Name: "other"},
+		ActorUid: "other-actor-uid",
+	})
+
+	actor := storetest.MustCreateActor(t, ctx, persistence, &ateapi.Actor{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "team-a", Name: "id1"},
+		Status:   &ateapi.ActorStatus{State: ateapi.ActorState_ACTOR_STATE_SUSPENDED},
+	})
+
+	w := &ActorWorkflow{gates: testGates, store: persistence, workerCache: wc, scheduler: scheduling.New(wc)}
+	_, _, _, err = w.assignWorkerAttempt(ctx, resources.ActorRef{Atespace: "team-a", Name: "id1"}, actor, &ateapi.ActorTemplate{}, store.Precondition{})
+	if !errors.Is(err, errWorkerFilledUp) {
+		t.Fatalf("assignWorkerAttempt() = %v, want errWorkerFilledUp when row-locked worker is full", err)
+	}
+
+	// Verify admit observed the row-locked full worker into wc immediately so wc
+	// knows contested-pod is at capacity without waiting for watch delivery.
+	cached, err := wc.Worker(testWorkerUID("contested-pod"))
+	if err != nil {
+		t.Fatalf("wc.Worker(contested-pod): %v", err)
+	}
+	if got := cached.GetStatus().GetAllocated().GetActors(); got != 1 {
+		t.Errorf("cached contested-pod allocated actors = %d, want 1 after Observe", got)
+	}
+}
+
 // conflictInjectingStore wraps a store and runs inject exactly once,
 // immediately before the first update, simulating a concurrent writer racing
 // the step's read-modify-write window.

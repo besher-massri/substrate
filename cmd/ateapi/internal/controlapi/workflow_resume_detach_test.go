@@ -416,9 +416,10 @@ func TestDetachFromNode(t *testing.T) {
 // writes one scheduler record, unless the detach fails.
 func TestResumeActor_DetachesFromFullNode(t *testing.T) {
 	tests := []struct {
-		name      string
-		node1     bool
-		node2Full bool
+		name       string
+		node1      bool
+		staleCache bool
+		node2Full  bool
 		// setupWorkers adds workers after the ones on node-1 and node-2 are
 		// stored, before the worker cache starts.
 		setupWorkers func(t *testing.T, ctx context.Context, st store.Interface, workers map[string]*ateapi.Worker)
@@ -443,6 +444,12 @@ func TestResumeActor_DetachesFromFullNode(t *testing.T) {
 	}{
 		{
 			name:         "node-1 full: detaches and resumes on node-2",
+			wantNode:     "node-2",
+			wantOutcomes: []string{ateattr.SchedulerOutcomeAssigned},
+		},
+		{
+			name:         "node-1 full in store with stale cache: detaches and resumes on node-2",
+			staleCache:   true,
 			wantNode:     "node-2",
 			wantOutcomes: []string{ateattr.SchedulerOutcomeAssigned},
 		},
@@ -609,7 +616,7 @@ func TestResumeActor_DetachesFromFullNode(t *testing.T) {
 				"node-1": seedRuntimeWorker(t, ctx, st, "pod-1", "node-1", testSandboxRuntime()),
 				"node-2": seedRuntimeWorker(t, ctx, st, "pod-2", "node-2", testSandboxRuntime()),
 			}
-			if !tt.node1 {
+			if !tt.node1 && !tt.staleCache {
 				fillWorker(t, st, workers["node-1"])
 			}
 			if tt.node2Full {
@@ -629,6 +636,9 @@ func TestResumeActor_DetachesFromFullNode(t *testing.T) {
 				a.Status.Snapshots = []*ateapi.Snapshot{proto.CloneOf(snap)}
 			})
 			w, atelet := newDetachTestWorkflow(t, ctx, st)
+			if tt.staleCache {
+				fillWorker(t, st, workers["node-1"])
+			}
 			instruments, reader := newAssignmentReader(t)
 			w.instruments = instruments
 			addAteletOnNode(t, w, "node-2")

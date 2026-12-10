@@ -28,6 +28,7 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
@@ -49,10 +50,11 @@ type Cache struct {
 	store          workerListWatcher
 	relistInterval time.Duration
 
-	mu       sync.RWMutex
-	workers  map[string]*ateapi.Worker
-	byNode   map[string][]*ateapi.Worker
-	handlers []func(*ateapi.Worker)
+	mu            sync.RWMutex
+	workers       map[string]*ateapi.Worker
+	byNode        map[string][]*ateapi.Worker
+	lastSlotFreed map[string]int64
+	handlers      []func(*ateapi.Worker)
 
 	ready atomic.Bool
 }
@@ -97,6 +99,7 @@ func New(store workerListWatcher, relistInterval time.Duration) *Cache {
 		relistInterval: relistInterval,
 		workers:        make(map[string]*ateapi.Worker),
 		byNode:         make(map[string][]*ateapi.Worker),
+		lastSlotFreed:  make(map[string]int64),
 	}
 }
 
@@ -184,7 +187,30 @@ func (c *Cache) Forget(name string) {
 	if old, ok := c.workers[name]; ok {
 		c.removeFromNodeLocked(name, old.GetNodeName())
 		delete(c.workers, name)
+		delete(c.lastSlotFreed, name)
 	}
+}
+
+// Observe updates the cached view of w when a direct store read under a row
+// lock (such as in BindActorToWorker) observes a version at least as new as the
+// cached entry before the watch stream delivers it.
+func (c *Cache) Observe(w *ateapi.Worker) {
+	if c == nil || w == nil || workerKey(w) == "" {
+		return
+	}
+	c.applyEvent(store.WorkerEvent{
+		Type:   store.WorkerEventUpdated,
+		Worker: proto.CloneOf(w),
+	})
+}
+
+// WorkerLastSlotFreedNano returns the UnixNano timestamp of the most recent
+// actor-slot release observed for worker name, or 0 if no slot release has
+// been recorded since the worker entered the cache.
+func (c *Cache) WorkerLastSlotFreedNano(name string) int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lastSlotFreed[name]
 }
 
 // removeFromNodeLocked removes the worker with the given key from node's entry
@@ -349,12 +375,16 @@ func (c *Cache) applyEvent(event store.WorkerEvent) {
 		if existing, ok := c.workers[key]; ok {
 			c.removeFromNodeLocked(key, existing.GetNodeName())
 			delete(c.workers, key)
+			delete(c.lastSlotFreed, key)
 		}
 	case store.WorkerEventCreated, store.WorkerEventUpdated:
 		existing, ok := c.workers[key]
 		if !ok || event.Worker.GetMetadata().GetVersion() >= existing.GetMetadata().GetVersion() {
 			if ok && existing.GetNodeName() != event.Worker.GetNodeName() {
 				c.removeFromNodeLocked(key, existing.GetNodeName())
+			}
+			if ok && event.Worker.GetStatus().GetAllocated().GetActors() < existing.GetStatus().GetAllocated().GetActors() {
+				c.lastSlotFreed[key] = time.Now().UnixNano()
 			}
 			c.workers[key] = event.Worker
 			c.putByNodeLocked(key, event.Worker)
