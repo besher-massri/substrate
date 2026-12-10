@@ -30,10 +30,13 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/ateworker/actornet"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
 	"go.ate.dev/substrate/internal/ateworker/phaselog"
+	"go.ate.dev/substrate/internal/atunnel"
 	"go.ate.dev/substrate/internal/workerstats"
 
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/ch"
@@ -217,6 +220,46 @@ func (s *AteWorkerService) reconstructDeltaWithSlot(ctx context.Context, actorUI
 	return targetDir, false, lease, nil
 }
 
+// Package-level seams for testing parallel restore error cleanup without
+// touching /run/vc/vm, /sys/fs/cgroup, or spawning a real cloud-hypervisor binary.
+var (
+	restoreVMDir         = kata.VMDir
+	launchRestoreVMM     = ch.LaunchVMM
+	openRestoreActorLeaf = cgroup.OpenActorLeaf
+)
+
+// readaheadSparseMemoryRanges issues asynchronous kernel readahead
+// (FADV_WILLNEED) in 128 KiB chunks across all populated data extents of
+// memPath so populated pages warm into the host page cache ahead of guest
+// memory restore.
+func readaheadSparseMemoryRanges(ctx context.Context, memPath string) {
+	f, err := os.Open(memPath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return
+	}
+	fd, size := int(f.Fd()), fi.Size()
+	const chunk = 128 * 1024
+	for off := int64(0); off < size && ctx.Err() == nil; {
+		ds, serr := unix.Seek(fd, off, unix.SEEK_DATA)
+		if serr != nil {
+			break
+		}
+		de, serr := unix.Seek(fd, ds, unix.SEEK_HOLE)
+		if serr != nil {
+			break
+		}
+		for pos := ds; pos < de && ctx.Err() == nil; pos += chunk {
+			_ = unix.Fadvise(fd, pos, min(int64(chunk), de-pos), unix.FADV_WILLNEED)
+		}
+		off = de
+	}
+}
+
 // RestoreWorkload brings the actor back from a snapshot, on a possibly different
 // pod. What that means depends on the fidelity the snapshot was taken with:
 //
@@ -386,43 +429,64 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	}
 
 	rr := s.resolveRuntime(p.assetPaths)
-	egress, err := s.tunnel.PrepareEgress(ctx, p.attribution(), p.egressGateway)
-	if err != nil {
-		return err
-	}
-	// On failure, undo everything below that outlives the processes. This defer
-	// MUST stay registered first (right after PrepareEgress): defers run last
-	// in, first out, so it runs after the defers below have drained the
-	// background untar and stopped cloud-hypervisor and virtiofsd. Only then is
-	// it safe to sweep the sandbox state (which detaches the merged rootfs
-	// overlays over the upper dir) and remove the upper dir; moving a defer
-	// above this one would remove the upper under a live untar or overlay.
-	defer func() {
-		if retErr != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			if cleanupErr := s.tunnel.Deactivate(cleanupCtx, p.attribution()); cleanupErr != nil {
-				slog.WarnContext(cleanupCtx, "Failed to deactivate actor networking after Restore failure", slog.Any("err", cleanupErr))
-			}
-			s.cleanupFailedRestoreRootfs(cleanupCtx, actorUID, p.actorDirs)
-		}
-	}()
-	s.cleanupSandboxState(ctx, actorUID)
-
-	// Repoint the snapshot's per-actor paths to this actor's: its VMDir
-	// sockets and files, and the kernel and guest image atelet staged under
-	// this actor's own directory.
 	srcID := actorUID
 	if b, rerr := os.ReadFile(filepath.Join(restoreDir, baseIDFile)); rerr == nil {
 		if v := strings.TrimSpace(string(b)); v != "" {
 			srcID = v
 		}
 	}
-	vmmRestoreDir, vmmPreserveRestoreDir, slotLease, err := s.reconstructDeltaWithSlot(ctx, actorUID, srcID, restoreDir, p.actorDirs, preserveRestoreDir)
-	if err != nil {
-		return err
-	}
+
+	var egress *atunnel.ActorEgress
+	var egressDone, prepDone chan error
+	var readaheadDone chan struct{}
+	egressJoined, prepJoined, readaheadJoined := false, false, false
+	bgCtx, cancelBg := context.WithCancel(ctx)
+	defer cancelBg()
+	readaheadCtx, cancelReadahead := context.WithCancel(bgCtx)
+	defer cancelReadahead()
+
+	// On failure, undo everything below that outlives the processes. This defer
+	// MUST stay registered before any background goroutines or child processes:
+	// defers run last in, first out, so it runs only after the defers below have
+	// cancelled and drained in-flight prep/egress/untar/readahead goroutines and
+	// stopped cloud-hypervisor and virtiofsd. Only then is it safe to sweep the
+	// sandbox state (which detaches the merged rootfs overlays over the upper
+	// dir) and remove the upper dir; moving a defer above this one would remove
+	// the upper under a live untar or overlay.
 	defer func() {
+		if retErr != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if s.tunnel != nil {
+				if cleanupErr := s.tunnel.Deactivate(cleanupCtx, p.attribution()); cleanupErr != nil {
+					slog.WarnContext(cleanupCtx, "Failed to deactivate actor networking after Restore failure", slog.Any("err", cleanupErr))
+				}
+			}
+			if p.actorDirs != nil {
+				s.cleanupFailedRestoreRootfs(cleanupCtx, actorUID, p.actorDirs)
+			}
+		}
+	}()
+
+	var (
+		vmmRestoreDir         = restoreDir
+		vmmPreserveRestoreDir = preserveRestoreDir
+		slotLease             *goldenSlotLease
+	)
+	defer func() {
+		if retErr != nil {
+			cancelBg()
+		}
+		cancelReadahead()
+		if egressDone != nil && !egressJoined {
+			<-egressDone
+		}
+		if prepDone != nil && !prepJoined {
+			<-prepDone
+		}
+		if readaheadDone != nil && !readaheadJoined {
+			<-readaheadDone
+		}
 		if slotLease != nil {
 			slotLease.abort()
 		}
@@ -430,13 +494,84 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 			_ = os.RemoveAll(vmmRestoreDir)
 		}
 	}()
-	if err := rewriteSnapshotPaths(vmmRestoreDir, actorUID, kernel, image); err != nil {
-		return fmt.Errorf("while rewriting snapshot paths: %w", err)
-	}
-	if err := os.MkdirAll(kata.VMDir(actorUID), 0o700); err != nil {
+
+	egressDone = make(chan error, 1)
+	go func() {
+		var err error
+		if s.tunnel != nil {
+			egress, err = s.tunnel.PrepareEgress(bgCtx, p.attribution(), p.egressGateway)
+		}
+		egressDone <- err
+	}()
+	s.cleanupSandboxState(ctx, actorUID)
+	vmDir := restoreVMDir(actorUID)
+	if err := os.MkdirAll(vmDir, 0o700); err != nil {
 		return fmt.Errorf("while creating VM dir: %w", err)
 	}
+	prepDone = make(chan error, 1)
+	go func() {
+		var err error
+		vmmRestoreDir, vmmPreserveRestoreDir, slotLease, err = s.reconstructDeltaWithSlot(bgCtx, actorUID, srcID, restoreDir, p.actorDirs, preserveRestoreDir)
+		if err != nil {
+			prepDone <- err
+			return
+		}
+		// Repoint the snapshot's per-actor paths to this actor's: its VMDir
+		// sockets and files, and the kernel and guest image atelet staged under
+		// this actor's own directory.
+		if err := rewriteSnapshotPaths(vmmRestoreDir, actorUID, kernel, image); err != nil {
+			prepDone <- fmt.Errorf("while rewriting snapshot paths: %w", err)
+			return
+		}
+		if slotLease == nil {
+			done := make(chan struct{})
+			readaheadDone = done
+			memPath := filepath.Join(vmmRestoreDir, "memory-ranges")
+			go func() {
+				defer close(done)
+				readaheadSparseMemoryRanges(readaheadCtx, memPath)
+			}()
+		}
+		prepDone <- nil
+	}()
 	tPrep := time.Now()
+
+	leaf, err := openRestoreActorLeaf(actorUID, sizing.EffectiveContainerMilliCPU(p.size.MilliCPU), s.leafMemoryHigh(p.size.MemoryBytes))
+	if err != nil {
+		return err
+	}
+	defer leaf.Close()
+
+	apiSocket := filepath.Join(vmDir, "clh-api-restore.sock")
+	type vmmLaunchResult struct {
+		proc   *child.Process
+		client *ch.Client
+		err    error
+	}
+	earlyVMMCh := make(chan vmmLaunchResult, 1)
+	earlyVMMJoined := false
+	vmmSysProcAttr := leaf.SysProcAttr()
+	go func() {
+		proc, cl, lerr := launchRestoreVMM(bgCtx, ch.LaunchVMMOptions{
+			Binary: rr.chBinary, APISocket: apiSocket, Stdout: slogWriter{ctx}, Stderr: slogWriter{ctx},
+			SysProcAttr: vmmSysProcAttr,
+		})
+		earlyVMMCh <- vmmLaunchResult{proc: proc, client: cl, err: lerr}
+	}()
+	var chProc *child.Process
+	var client *ch.Client
+	defer func() {
+		if !earlyVMMJoined {
+			if retErr != nil {
+				cancelBg()
+			}
+			res := <-earlyVMMCh
+			chProc = res.proc
+		}
+		if retErr != nil && chProc != nil {
+			chProc.Stop()
+		}
+	}()
 
 	// MEMORY snapshots carry each container's upper as a tar (rootfsUpperTarFile).
 	// Start re-materializing the upper contents NOW, in the background: the
@@ -470,41 +605,24 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 		return err
 	}
 	tBundles := time.Now()
-	// The overlay mounts need the upper on disk: join the background untar (still
-	// overlapped with the bundle preparation above), then assemble the merged trees
-	// and serve them.
+	// The overlay mounts need the upper on disk and buildTaps / vm.restore need
+	// vmmRestoreDir finalized: join both background tasks before staging lowers
+	// and building TAPs in parallel.
 	untarErr := <-untarDone
 	untarJoined = true
 	if untarErr != nil {
 		return untarErr
 	}
+	prepErr := <-prepDone
+	prepJoined = true
+	if prepErr != nil {
+		return prepErr
+	}
 	tUpper := time.Now()
-	leaf, err := cgroup.OpenActorLeaf(actorUID, sizing.EffectiveContainerMilliCPU(p.size.MilliCPU), s.leafMemoryHigh(p.size.MemoryBytes))
-	if err != nil {
-		return err
-	}
-	defer leaf.Close()
-	vfsdProc, err := s.stageMergedRootfs(ctx, rr, actorUID, p.actorDirs, ctrs, containers, leaf.SysProcAttr())
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if retErr != nil {
-			vfsdProc.Stop()
-		}
-	}()
-
-	tLowers := time.Now()
-	tDurable := tLowers
 
 	// Networking: rebuild the actor's namespace; the snapshot's virtio-net is
-	// fd-backed, so CH needs fresh tap FDs (net_fds) on restore. The caller
-	// unhosts on failure, once the defers here have stopped the actor's
-	// processes.
-	netDevs, err := ch.SnapshotNetDevices(restoreDir)
-	if err != nil {
-		return fmt.Errorf("while reading snapshot net devices: %w", err)
-	}
+	// fd-backed, so CH needs fresh tap FDs (net_fds) on restore. Overlap tap
+	// setup with merged rootfs staging and virtiofsd startup.
 	var restoredNets []ch.RestoredNet
 	var tapFiles []*os.File
 	defer func() {
@@ -512,34 +630,58 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 			_ = f.Close()
 		}
 	}()
-	for i, nd := range netDevs {
-		files, terr := setupActorTap(ctx, s.sandboxNetNS(actorUID), fmt.Sprintf("tap%d_kata", i), nd.QueuePairs, s.families)
-		if terr != nil {
-			return fmt.Errorf("while building restore tap for %s: %w", nd.ID, terr)
+	buildTaps := func() error {
+		netDevs, nerr := ch.SnapshotNetDevices(vmmRestoreDir)
+		if nerr != nil {
+			return fmt.Errorf("while reading snapshot net devices: %w", nerr)
 		}
-		tapFiles = append(tapFiles, files...)
-		rn := ch.RestoredNet{ID: nd.ID}
-		for _, f := range files {
-			rn.FDs = append(rn.FDs, int(f.Fd()))
+		for i, nd := range netDevs {
+			files, terr := setupActorTap(ctx, s.sandboxNetNS(actorUID), fmt.Sprintf("tap%d_kata", i), nd.QueuePairs, s.families)
+			if terr != nil {
+				return fmt.Errorf("while building restore tap for %s: %w", nd.ID, terr)
+			}
+			tapFiles = append(tapFiles, files...)
+			rn := ch.RestoredNet{ID: nd.ID}
+			for _, f := range files {
+				rn.FDs = append(rn.FDs, int(f.Fd()))
+			}
+			restoredNets = append(restoredNets, rn)
 		}
-		restoredNets = append(restoredNets, rn)
+		return nil
 	}
 
-	// Relaunch CH and restore with the tap FDs attached (SCM_RIGHTS).
-	apiSocket := filepath.Join(kata.VMDir(actorUID), "clh-api-restore.sock")
+	var vfsdProc *child.Process
+	defer func() {
+		if retErr != nil && vfsdProc != nil {
+			vfsdProc.Stop()
+		}
+	}()
+
+	var tapErr error
+	tapDone := make(chan struct{})
+	go func() {
+		defer close(tapDone)
+		tapErr = buildTaps()
+	}()
+	vfsdProc, err = s.stageMergedRootfs(ctx, rr, actorUID, p.actorDirs, ctrs, containers, leaf.SysProcAttr())
+	tLowers := time.Now()
+	tDurable := tLowers
+	<-tapDone
+	if err != nil {
+		return err
+	}
+	if tapErr != nil {
+		return tapErr
+	}
 	tTap := time.Now()
-	chProc, client, err := ch.LaunchVMM(ctx, ch.LaunchVMMOptions{
-		Binary: rr.chBinary, APISocket: apiSocket, Stdout: slogWriter{ctx}, Stderr: slogWriter{ctx},
-		SysProcAttr: leaf.SysProcAttr(),
-	})
+
+	// Join the early-launched VMM and restore with the tap FDs attached (SCM_RIGHTS).
+	res := <-earlyVMMCh
+	earlyVMMJoined = true
+	chProc, client, err = res.proc, res.client, res.err
 	if err != nil {
 		return restoreVMMError(ctx, "launching VMM for restore", err)
 	}
-	defer func() {
-		if retErr != nil {
-			chProc.Stop()
-		}
-	}()
 	// How guest RAM comes back depends on the VMM (see restoreMemMode), and the rest
 	// of the actor's lifecycle follows from that choice:
 	//
@@ -574,6 +716,18 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 		}
 	}
 	tVMRestore := time.Now()
+	egressErr := <-egressDone
+	egressJoined = true
+	if egressErr != nil {
+		return egressErr
+	}
+	// Stop any in-flight FADV_WILLNEED readahead before dropping the staged
+	// memory image or issuing FADV_DONTNEED so the two hints never race.
+	cancelReadahead()
+	if readaheadDone != nil {
+		<-readaheadDone
+		readaheadJoined = true
+	}
 	// An eager restore has read the whole snapshot into guest memory, and nothing
 	// merges against it afterwards, so drop the staged memory image and evict its
 	// page cache before resuming the VM so guest RAM and snapshot page cache do
@@ -635,8 +789,10 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 		return restoreGuestReadyError(ctx, "reseeding guest CRNG", err)
 	}
 	guestAC = activeAC
-	if err := s.tunnel.ActivateEgress(p.attribution(), egress); err != nil {
-		return err
+	if s.tunnel != nil {
+		if err := s.tunnel.ActivateEgress(p.attribution(), egress); err != nil {
+			return err
+		}
 	}
 	tReseeded := time.Now()
 
@@ -648,15 +804,10 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 		s.watchContainer(guestAC, attribution, c.id, c.name)
 	}
 
-	s.lowerActorWeightToSteady(ctx, leaf)
-	defer func() {
-		if retErr != nil {
-			s.raiseActorWeightForTransition(ctx, actorUID)
-		}
-	}()
-
-	// Block until every wakeup-probe-enabled container reports 200.
-	if err := wakeupprobe.WaitAll(ctx, containers, actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(actorUID))); err != nil {
+	// Block until every wakeup-probe-enabled container reports 200. Keep the
+	// actor leaf at TransitionCPUWeight until ingress is active so steady-state
+	// neighbors cannot starve the resuming guest during its readiness check.
+	if err := wakeupprobe.WaitAllFast(ctx, containers, actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(actorUID))); err != nil {
 		return fmt.Errorf("while waiting for container wakeup probe: %w", err)
 	}
 
@@ -716,6 +867,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	if err := s.tunnel.ActivateIngress(p.attribution(), s.sandboxDialer(p.actorUID)); err != nil {
 		return err
 	}
+	s.lowerActorWeightToSteady(ctx, leaf)
 	ra.memory.Resume(uint64(s.leafMemoryHigh(p.size.MemoryBytes)))
 	s.setRunningVM(actorUID, ra)
 	go s.watchVM(p.attribution(), p.actorDirs, ra)

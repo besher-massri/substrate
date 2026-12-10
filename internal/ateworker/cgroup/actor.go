@@ -66,6 +66,11 @@ func OpenActorLeaf(actorUID string, milliCPU, memoryHigh int64) (*ActorLeaf, err
 	return openActorLeaf(Root, actorUID, milliCPU, memoryHigh)
 }
 
+// OpenActorLeafUnder is OpenActorLeaf for a leaf under root rather than Root.
+func OpenActorLeafUnder(root, actorUID string, milliCPU, memoryHigh int64) (*ActorLeaf, error) {
+	return openActorLeaf(root, actorUID, milliCPU, memoryHigh)
+}
+
 func openActorLeaf(root, actorUID string, milliCPU, memoryHigh int64) (*ActorLeaf, error) {
 	path, err := actorLeafPath(root, actorUID)
 	if err != nil {

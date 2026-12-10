@@ -27,8 +27,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -40,6 +42,7 @@ import (
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/kata"
 	"go.ate.dev/substrate/internal/actorlock"
 	"go.ate.dev/substrate/internal/apierror"
+	"go.ate.dev/substrate/internal/ateworker/cgroup"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 )
@@ -1165,4 +1168,257 @@ func TestDifferentialSnapshotWritesDisabledByDefault(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReadaheadSparseMemoryRanges(t *testing.T) {
+	// Missing file should be a safe no-op.
+	readaheadSparseMemoryRanges(t.Context(), filepath.Join(t.TempDir(), "nonexistent"))
+
+	memPath := filepath.Join(t.TempDir(), "memory-ranges")
+	f, err := os.Create(memPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 512 * 1024
+	if err := f.Truncate(size); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{0x42}, 64*1024), 64*1024); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{0x24}, 192*1024), 256*1024); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	readaheadSparseMemoryRanges(t.Context(), memPath)
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	readaheadSparseMemoryRanges(canceledCtx, memPath)
+}
+
+func TestRestoreMemoryFidelityParallelPrepCleanupOnError(t *testing.T) {
+	t.Run("stops early-launched VMM when bundle prep fails", func(t *testing.T) {
+		cgroupDir := t.TempDir()
+		origOpenLeaf := openRestoreActorLeaf
+		openRestoreActorLeaf = func(uid string, milliCPU, memHigh int64) (*cgroup.ActorLeaf, error) {
+			return cgroup.OpenActorLeafUnder(cgroupDir, uid, milliCPU, memHigh)
+		}
+		t.Cleanup(func() { openRestoreActorLeaf = origOpenLeaf })
+
+		vmBase := t.TempDir()
+		origVMDir := restoreVMDir
+		restoreVMDir = func(id string) string { return filepath.Join(vmBase, id) }
+		t.Cleanup(func() { restoreVMDir = origVMDir })
+
+		var launchedPID atomic.Int64
+		var launchedProc atomic.Pointer[child.Process]
+		vmmStarted := make(chan struct{})
+		origLaunch := launchRestoreVMM
+		launchRestoreVMM = func(_ context.Context, o ch.LaunchVMMOptions) (*child.Process, *ch.Client, error) {
+			cmd := exec.Command("sleep", "60")
+			proc, err := child.Start(cmd)
+			if err != nil {
+				return nil, nil, err
+			}
+			launchedPID.Store(int64(cmd.Process.Pid))
+			launchedProc.Store(proc)
+			close(vmmStarted)
+			return proc, ch.NewClient(o.APISocket), nil
+		}
+		t.Cleanup(func() { launchRestoreVMM = origLaunch })
+
+		dir := writeSnapshotConfig(t, []map[string]any{
+			{"tag": kata.FsTag, "socket": "/run/vc/vm/golden/virtiofsd.sock"},
+		})
+		s := &AteWorkerService{}
+		p := actorBootParams{
+			actorUID: "actor-parallel-vmm-cleanup",
+			actorDirs: &ateworkerpb.ActorDirs{
+				RootDir:      t.TempDir(),
+				RestoreDir:   dir,
+				OciBundleDir: t.TempDir(),
+			},
+			assetPaths: map[string]string{
+				assetKernel: "/var/lib/ate/actors/actor-parallel-vmm-cleanup/sandbox-assets/kata-kernel",
+				assetImage:  "/var/lib/ate/actors/actor-parallel-vmm-cleanup/sandbox-assets/kata-image",
+			},
+			containers: []*ateworkerpb.Container{{Name: "missing-bundle"}},
+		}
+		err := s.restoreMemoryFidelity(t.Context(), p, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, dir, false, time.Now())
+		if err == nil {
+			t.Fatal("restoreMemoryFidelity succeeded with missing bundle, want error")
+		}
+		select {
+		case <-vmmStarted:
+		default:
+			t.Fatal("earlyVMMCh did not start VMM before returning")
+		}
+		select {
+		case <-launchedProc.Load().Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("early-launched VMM process was not stopped and reaped on bundle failure")
+		}
+		pid := int(launchedPID.Load())
+		if killErr := syscall.Kill(pid, 0); !errors.Is(killErr, syscall.ESRCH) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("early-launched VMM pid %d still alive after bundle failure (kill(0) = %v)", pid, killErr)
+		}
+	})
+
+	t.Run("aborts acquired slot lease and removes staged dir on later stage error", func(t *testing.T) {
+		t.Setenv(envMicroVMDiffSnapshot, "true")
+
+		cgroupDir := t.TempDir()
+		origOpenLeaf := openRestoreActorLeaf
+		openRestoreActorLeaf = func(uid string, milliCPU, memHigh int64) (*cgroup.ActorLeaf, error) {
+			return cgroup.OpenActorLeafUnder(cgroupDir, uid, milliCPU, memHigh)
+		}
+		t.Cleanup(func() { openRestoreActorLeaf = origOpenLeaf })
+
+		tmpRoot := t.TempDir()
+		origActorsDir := nodepath.ActorsDir
+		nodepath.ActorsDir = filepath.Join(tmpRoot, "actors")
+		t.Cleanup(func() { nodepath.ActorsDir = origActorsDir })
+
+		tmpfsRoot := useTmpfsSlots(t)
+
+		vmBase := filepath.Join(tmpRoot, "vm")
+		origVMDir := restoreVMDir
+		restoreVMDir = func(id string) string { return filepath.Join(vmBase, id) }
+		t.Cleanup(func() { restoreVMDir = origVMDir })
+
+		origLaunch := launchRestoreVMM
+		launchRestoreVMM = func(ctx context.Context, _ ch.LaunchVMMOptions) (*child.Process, *ch.Client, error) {
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		}
+		t.Cleanup(func() { launchRestoreVMM = origLaunch })
+
+		const (
+			baseID   = "golden-slot-cleanup-base"
+			actorUID = "warm-slot-cleanup-actor"
+		)
+		base := bytes.Repeat([]byte{0x11}, 32*1024)
+		coldPath := filepath.Join(tmpRoot, "cold-mem")
+		if err := os.WriteFile(coldPath, base, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureGoldenBaseCached(t.Context(), baseID, coldPath); err != nil {
+			t.Fatalf("ensureGoldenBaseCached: %v", err)
+		}
+		baseFile := goldenBaseMemoryRangesPath(baseID)
+		goldenPrewarmStarted.Store(baseFile, struct{}{})
+		t.Cleanup(func() { goldenPrewarmStarted.Delete(baseFile) })
+		pool := getOrCreateBaseSlotPool(baseFile, tmpfsRoot)
+		if !pool.ready(t.Context()) {
+			t.Fatal("tmpfs slot pool not ready")
+		}
+		pool.replenishOneSlot()
+		seeded := waitIdleSlots(t, pool, 1)
+		slotPath := seeded[0].path
+		pool.idle <- seeded[0]
+
+		restoreDir := writeSnapshotConfig(t, []map[string]any{
+			{"tag": kata.FsTag, "socket": "/run/vc/vm/golden/virtiofsd.sock"},
+		})
+		if err := os.WriteFile(filepath.Join(restoreDir, baseIDFile), []byte(baseID), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(restoreDir, "state.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		warmMem := append([]byte(nil), base...)
+		warmMem[0] = 0x99
+		if err := os.WriteFile(filepath.Join(restoreDir, "memory-ranges"), warmMem, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srcUpper := t.TempDir()
+		if _, _, err := kata.MkdirUpperWorkDirs(srcUpper, "app"); err != nil {
+			t.Fatal(err)
+		}
+		s := &AteWorkerService{}
+		if err := s.tarRootfsUpper(t.Context(), srcUpper, restoreDir, []string{"app"}); err != nil {
+			t.Fatalf("tarRootfsUpper: %v", err)
+		}
+		if err := s.maybeDeflateCheckpointAgainstGoldenBase(t.Context(), baseID, actorUID, restoreDir); err != nil {
+			t.Fatalf("maybeDeflateCheckpointAgainstGoldenBase: %v", err)
+		}
+
+		// Track linkSlotFunc so the test proves prepDone actually acquired and
+		// bound the seeded tmpfs slot before the later stage failed.
+		var slotBound atomic.Bool
+		origLinkSlot := linkSlotFunc
+		linkSlotFunc = func(slotPath, outFile string) (bool, error) {
+			slotBound.Store(true)
+			return origLinkSlot(slotPath, outFile)
+		}
+		t.Cleanup(func() { linkSlotFunc = origLinkSlot })
+
+		// Provide a valid bundle dir (including /etc for WriteRootfsEtcFiles) so
+		// buildActorContainers, untarDone, and prepDone all complete
+		// (deterministically acquiring the tmpfs slot) before
+		// stageMergedRootfs/buildTaps fail later in the pipeline.
+		bundleDir := filepath.Join(tmpRoot, "bundles")
+		if err := os.MkdirAll(filepath.Join(bundleDir, "app", "rootfs", "etc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		actorRoot := filepath.Join(nodepath.ActorsDir, actorUID)
+		if err := os.MkdirAll(actorRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := actorBootParams{
+			actorUID: actorUID,
+			actorDirs: &ateworkerpb.ActorDirs{
+				RootDir:      actorRoot,
+				RestoreDir:   restoreDir,
+				OciBundleDir: bundleDir,
+			},
+			assetPaths: map[string]string{
+				assetKernel: "/var/lib/ate/actors/" + actorUID + "/sandbox-assets/kata-kernel",
+				assetImage:  "/var/lib/ate/actors/" + actorUID + "/sandbox-assets/kata-image",
+			},
+			containers: []*ateworkerpb.Container{{Name: "app"}},
+		}
+		err := s.restoreMemoryFidelity(t.Context(), p, ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, restoreDir, true, time.Now())
+		if err == nil {
+			t.Fatal("restoreMemoryFidelity succeeded without rootfs/VMM runtime, want error")
+		}
+		if !slotBound.Load() {
+			t.Fatalf("prepDone never bound tmpfs slot before error: %v", err)
+		}
+		// abort() asynchronously resets dirty pages on slotPath back to base
+		// and returns it to pool.idle (or removes it if pool.idle is full).
+		deadline := time.Now().Add(5 * time.Second)
+		for foundReset := false; !foundReset; {
+			select {
+			case returned := <-pool.idle:
+				if returned.path == slotPath {
+					got, rerr := os.ReadFile(slotPath)
+					if rerr != nil || !bytes.Equal(got, base) {
+						t.Fatalf("returned slot %q not reset to golden base (err=%v)", slotPath, rerr)
+					}
+					foundReset = true
+				}
+			default:
+				if _, serr := os.Stat(slotPath); errors.Is(serr, os.ErrNotExist) {
+					foundReset = true
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("aborted slot %q was neither returned to pool.idle nor removed", slotPath)
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+		stagedDir := filepath.Join(actorRoot, "delta-restore")
+		if _, serr := os.Stat(stagedDir); !errors.Is(serr, os.ErrNotExist) {
+			t.Errorf("staged delta restore dir %q still exists after error (stat err=%v)", stagedDir, serr)
+		}
+	})
 }
