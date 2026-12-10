@@ -115,6 +115,89 @@ func TestDialAgentRetryContextCanceled(t *testing.T) {
 	}
 }
 
+func TestAgentDialBackoff(t *testing.T) {
+	for attempt, want := range map[int]time.Duration{
+		1:                         agentDialFastInterval,
+		agentDialFastAttempts:     agentDialFastInterval,
+		agentDialFastAttempts + 1: agentDialInterval,
+		100:                       agentDialInterval,
+	} {
+		if got := agentDialBackoff(attempt); got != want {
+			t.Errorf("agentDialBackoff(%d) = %v, want %v", attempt, got, want)
+		}
+	}
+}
+
+func TestDialAgentRetryFastInitialPollAndFallback(t *testing.T) {
+	t.Run("recovers on attempt 2 with 1ms backoff", func(t *testing.T) {
+		var attempts int
+		start := time.Now()
+		ac, err := dialAgentRetryWith(t.Context(), "/unused", time.Second, func(context.Context, string) (*kata.AgentClient, error) {
+			attempts++
+			if attempts == 1 {
+				return nil, errors.New("connection refused")
+			}
+			return &kata.AgentClient{}, nil
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("dialAgentRetryWith: %v", err)
+		}
+		if ac == nil {
+			t.Fatal("dialAgentRetryWith returned nil agentConn")
+		}
+		if attempts != 2 {
+			t.Errorf("attempts = %d, want 2", attempts)
+		}
+		if elapsed >= agentDialInterval {
+			t.Errorf("attempt-2 recovery took %v, want < %v", elapsed, agentDialInterval)
+		}
+	})
+
+	t.Run("falls back to steady interval after fast window", func(t *testing.T) {
+		var attempts int
+		var tFastEnd, tSlowEnd time.Time
+		ac, err := dialAgentRetryWith(t.Context(), "/unused", 5*time.Second, func(context.Context, string) (*kata.AgentClient, error) {
+			attempts++
+			if attempts == agentDialFastAttempts+1 {
+				tFastEnd = time.Now()
+			}
+			if attempts <= agentDialFastAttempts+2 {
+				return nil, errors.New("not ready")
+			}
+			tSlowEnd = time.Now()
+			return &kata.AgentClient{}, nil
+		})
+		if err != nil {
+			t.Fatalf("dialAgentRetryWith: %v", err)
+		}
+		if ac == nil {
+			t.Fatal("dialAgentRetryWith returned nil agentConn")
+		}
+		if got := tSlowEnd.Sub(tFastEnd); got < agentDialInterval {
+			t.Errorf("wait across post-fast attempts = %v, want >= %v", got, agentDialInterval)
+		}
+	})
+
+	t.Run("honors context cancellation during backoff wait", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var attempts int
+		_, err := dialAgentRetryWith(ctx, "/unused", time.Minute, func(context.Context, string) (*kata.AgentClient, error) {
+			attempts++
+			if attempts == 1 {
+				cancel()
+			}
+			return nil, errors.New("not ready")
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("dialAgentRetryWith err = %v, want context.Canceled", err)
+		}
+		if attempts != 1 {
+			t.Errorf("attempts = %d, want 1", attempts)
+		}
+	})
+}
+
 // resolveGuestMemMiB gives the guest the whole declared limit, and errors when
 // the limit is unset or too small to boot a guest.
 func TestResolveGuestMemMiB(t *testing.T) {

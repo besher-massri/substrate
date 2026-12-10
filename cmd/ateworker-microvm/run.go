@@ -972,13 +972,24 @@ var errGuestStopped = errors.New("micro-VM stopped before the kata-agent answere
 // comes up cannot succeed (cloud-hypervisor has answered that CONNECT), so the wait
 // is the attempt plus the interval.
 //
-// They were 5s and 500ms, i.e. one attempt a second. What dominates this phase is
-// the guest not listening yet — measured at 1.37s on GKE — so the poll should cost
-// a fraction of that, not add half a second of its own.
+// Warm restores answer within a few milliseconds of vm.resume, so the first
+// agentDialFastAttempts retries poll at 1ms before falling back to
+// agentDialInterval (20ms) for slower cold boots.
 const (
 	agentDialAttemptTimeout = 300 * time.Millisecond
+	agentDialFastInterval   = 1 * time.Millisecond
+	agentDialFastAttempts   = 25
 	agentDialInterval       = 20 * time.Millisecond
 )
+
+// agentDialBackoff returns the pause after the given 1-based failed dial
+// attempt before retrying kata-agent over hybrid-vsock.
+func agentDialBackoff(attempt int) time.Duration {
+	if attempt <= agentDialFastAttempts {
+		return agentDialFastInterval
+	}
+	return agentDialInterval
+}
 
 // dialAgentRetry polls DialAgent until the kata-agent answers the hybrid-vsock
 // CONNECT (the socket file exists as soon as cloud-hypervisor boots, but the agent
@@ -986,7 +997,7 @@ const (
 //
 // Poll fast. A failed attempt is cheap — cloud-hypervisor answers the CONNECT of a
 // port nothing is listening on straight away — while a slow poll adds its whole
-// interval to every cold boot, for nothing.
+// interval to every cold boot or warm restore, for nothing.
 //
 // A dial that fails with ENOENT ends the poll immediately as errGuestStopped:
 // callers wait for the socket to appear before dialing, and cloud-hypervisor
@@ -994,12 +1005,21 @@ const (
 // has gone missing means the guest died. Polling on would only spend the rest
 // of the timeout to report a bare "no such file or directory".
 func dialAgentRetry(ctx context.Context, vsockPath string, timeout time.Duration) (*agentConn, error) {
+	return dialAgentRetryWith(ctx, vsockPath, timeout, kata.DialAgent)
+}
+
+func dialAgentRetryWith(
+	ctx context.Context,
+	vsockPath string,
+	timeout time.Duration,
+	dial func(context.Context, string) (*kata.AgentClient, error),
+) (*agentConn, error) {
 	deadline := time.Now().Add(timeout)
 	start := time.Now()
 	var lastErr error
 	for attempt := 1; ; attempt++ {
 		dctx, cancel := context.WithTimeout(ctx, agentDialAttemptTimeout)
-		ac, err := kata.DialAgent(dctx, vsockPath)
+		ac, err := dial(dctx, vsockPath)
 		cancel()
 		if err == nil {
 			slog.InfoContext(ctx, "kata-agent answered", slog.Int("attempts", attempt),
@@ -1022,7 +1042,7 @@ func dialAgentRetry(ctx context.Context, vsockPath string, timeout time.Duration
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(agentDialInterval):
+		case <-time.After(agentDialBackoff(attempt)):
 		}
 	}
 }
