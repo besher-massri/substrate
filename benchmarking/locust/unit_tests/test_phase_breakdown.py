@@ -172,6 +172,28 @@ class PhaseBreakdownTest(unittest.TestCase):
         _, _, output = append(api)
         self.assertNotIn("Warning: locust made", output)
 
+    def test_read_pod_logs_caps_pods_per_namespace(self):
+        cap = phase_breakdown.MAX_PHASE_BREAKDOWN_PODS_PER_NAMESPACE
+        self.assertEqual(cap, 256)
+        api = mock.Mock()
+        api.list_namespaced_pod.return_value = SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    metadata=SimpleNamespace(name=f"pod-{i}"),
+                    status=SimpleNamespace(container_statuses=[SimpleNamespace(restart_count=0)]),
+                )
+                for i in range(cap + 20)
+            ]
+        )
+        api.read_namespaced_pod_log.return_value = SimpleNamespace(
+            data=f"noise line\n{ATELET}\n".encode()
+        )
+        res = phase_breakdown.read_pod_logs(api, "ate-system", "app=atelet", 600)
+        self.assertEqual(res.pods_read, cap)
+        self.assertEqual(res.pods_failed, 0)
+        self.assertEqual(len(res.lines), cap)
+        self.assertEqual(api.read_namespaced_pod_log.call_count, cap)
+
 
 if __name__ == "__main__":
     unittest.main()

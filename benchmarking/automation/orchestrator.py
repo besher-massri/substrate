@@ -977,7 +977,7 @@ def run_test(
                 flush=True,
             )
             time.sleep(_delay)
-    timeout = parse_duration_seconds(test["duration"]) + 1800
+    timeout = parse_duration_seconds(test["duration"]) + 3600
     cm_data = None
     try:
         result = wait_for_job(job, timeout)
