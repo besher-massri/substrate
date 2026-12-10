@@ -942,6 +942,22 @@ def run_test(
         # The whole entry, so runner features (such as observers or evaluations)
         # read what they need without adding a new flag per field.
         flags += ["--test-entry", json.dumps(test)]
+        if not any(
+            str(f) == "--preseeded-cold-actors"
+            or str(f).startswith("--preseeded-cold-actors=")
+            for f in flags
+        ):
+            n_reg_raw = os.environ.get("ENVELOPE_N_REG", "").strip()
+            if n_reg_raw:
+                try:
+                    n_reg = int(n_reg_raw)
+                except ValueError:
+                    n_reg = 0
+                import cold_actors
+
+                target_cold = n_reg - cold_actors.participating_actors(test)
+                if target_cold > 0:
+                    flags += ["--preseeded-cold-actors", str(target_cold)]
     if dest:
         flags += ["--dest", dest]
     manifest = render_template(tmpl, subs, flags)

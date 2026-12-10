@@ -153,6 +153,14 @@ class TestBoomerConfig(unittest.TestCase):
         self.assertEqual(payload["other"], "val")
         self.assertNotIn("custom_key", boomer_config._payload(opts, {}))
 
+    def test_build_config_json_hot_actor_prob(self):
+        raw = boomer_config.build_config_json([
+            "--hot-actor-prob",
+            "0.8",
+        ])
+        parsed = json.loads(raw)
+        self.assertEqual(parsed["hot_actor_prob"], 0.8)
+
 
 if __name__ == "__main__":
     unittest.main()

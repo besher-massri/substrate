@@ -87,6 +87,20 @@ func RouterTLSConfig() (*tls.Config, error) {
 // and atenet-router. ClientCredBundle re-reads the bundle on every handshake,
 // so rotations are picked up without a restart.
 func DialControl(endpoint string) (*grpc.ClientConn, ateapi.ControlClient, error) {
+	conns, stubs, err := DialControlPool(endpoint, 1)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conns[0], stubs[0], nil
+}
+
+// DialControlPool opens size independent authenticated gRPC connections to
+// ateapi sharing one Kubernetes resolver client so high-concurrency callers
+// spread streams across multiple HTTP/2 connections.
+func DialControlPool(endpoint string, size int) ([]*grpc.ClientConn, []ateapi.ControlClient, error) {
+	if size < 1 {
+		size = 1
+	}
 	k8sConfig, err := rest.InClusterConfig()
 	if err != nil {
 		loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
@@ -112,9 +126,18 @@ func DialControl(endpoint string) (*grpc.ClientConn, ateapi.ControlClient, error
 	dialOpts = append(dialOpts, grpc.WithResolvers(k8sresolver.NewBuilder(k8sClient)))
 	dialOpts = append(dialOpts, grpc.WithStatsHandler(otelgrpc.NewClientHandler()))
 
-	conn, err := grpc.NewClient(endpoint, dialOpts...)
-	if err != nil {
-		return nil, nil, fmt.Errorf("dial %s: %w", endpoint, err)
+	conns := make([]*grpc.ClientConn, 0, size)
+	stubs := make([]ateapi.ControlClient, 0, size)
+	for range size {
+		conn, err := grpc.NewClient(endpoint, dialOpts...)
+		if err != nil {
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			return nil, nil, fmt.Errorf("dial %s: %w", endpoint, err)
+		}
+		conns = append(conns, conn)
+		stubs = append(stubs, ateapi.NewControlClient(conn))
 	}
-	return conn, ateapi.NewControlClient(conn), nil
+	return conns, stubs, nil
 }

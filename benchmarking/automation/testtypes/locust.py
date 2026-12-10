@@ -39,6 +39,7 @@ import os
 import re
 from typing import Any
 
+import cold_actors
 import controlplane
 import workers
 from util import build_and_push
@@ -239,6 +240,7 @@ def workloads(test: dict[str, Any]) -> dict[str, Any]:
     workload_config: dict[str, Any] = {}
     for workload, config in resolved:
         merge_workload_config(workload_config, workload.install(config))
+    cold_actors.prepopulate(test)
     return workload_config
 
 

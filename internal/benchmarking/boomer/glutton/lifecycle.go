@@ -25,8 +25,10 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -93,8 +95,11 @@ func initPing(cfg *userclass.Config) (taskFn func(), shutdown func(context.Conte
 }
 
 type taskRuntime struct {
-	cfg   *userclass.Config
-	users sync.Map // goroutineID → *gluttonUser
+	cfg          *userclass.Config
+	users        sync.Map // goroutineID → *gluttonUser
+	atespaceOnce sync.Once
+	atespaceErr  error
+	vuSeq        atomic.Uint64
 }
 
 // iterate is the task function boomer calls in a loop on each VU goroutine.
@@ -149,6 +154,13 @@ func (r *taskRuntime) iterate() {
 			user.replaceActor(ctx, actor)
 		}
 		return
+	}
+
+	if actor.uncreated {
+		if err := actor.create(ctx); err != nil {
+			return
+		}
+		actor.uncreated = false
 	}
 
 	if !actor.actorRunning || dynconfig.Get[gluttonKnobs](r.cfg.Dyn).LifecycleMode != dynconfig.LifecycleModeNone {
@@ -207,32 +219,41 @@ func (r *taskRuntime) startUser(ctx context.Context) (*gluttonUser, error) {
 	if n < 1 {
 		n = 1
 	}
+	vuIdx := int(r.vuSeq.Add(1) - 1)
+	hotProb := dynconfig.Get[gluttonKnobs](r.cfg.Dyn).HotActorProb
 	u := &gluttonUser{actors: make([]*gluttonActor, 0, n)}
 	bmetrics.UpdateUsers(userClass, 1)
 	var lastCreateErr error
 	for i := 0; i < n; i++ {
+		actorName := "sb-" + uuid.NewString()
+		uncreated := i > 0
+		firstResume := true
+		if i > 0 && hotProb != 0 {
+			coldID := vuIdx*(n-1) + i
+			actorName = "sb-cold-" + strconv.Itoa(coldID)
+			uncreated = coldID > 99_000_000
+			firstResume = false
+		}
 		a := &gluttonActor{
 			cfg:         r.cfg,
-			actorName:   "sb-" + uuid.NewString(),
-			firstResume: true,
+			actorName:   actorName,
+			uncreated:   uncreated,
+			firstResume: firstResume,
 		}
 		// Ensuring the atespace is idempotent (swallows AlreadyExists), so
-		// doing it once per VU is enough — subsequent actors would just make
-		// the same round-trip return AlreadyExists.
+		// doing it once per worker runtime is enough.
 		if i == 0 {
-			if err := a.ensureAtespace(ctx); err != nil {
+			r.atespaceOnce.Do(func() {
+				r.atespaceErr = a.ensureAtespace(ctx)
+			})
+			if r.atespaceErr != nil {
 				bmetrics.UpdateUsers(userClass, -1)
-				return nil, err
+				return nil, r.atespaceErr
 			}
-		}
-		if err := a.create(ctx); err != nil {
-			lastCreateErr = err
-			slog.Warn("glutton create failed partway; using actors created so far",
-				slog.String("atespace", r.cfg.Atespace),
-				slog.Int("wanted", n),
-				slog.Int("got", len(u.actors)),
-				slog.String("err", err.Error()))
-			break
+			if err := a.create(ctx); err != nil {
+				lastCreateErr = err
+				break
+			}
 		}
 		u.actors = append(u.actors, a)
 	}
@@ -248,9 +269,13 @@ func (r *taskRuntime) startUser(ctx context.Context) (*gluttonUser, error) {
 // leaks actors until shutdown — acceptable for benchmark runs that ramp up,
 // hold, then tear down cleanly.
 func (r *taskRuntime) shutdown(ctx context.Context) {
+	hotProb := dynconfig.Get[gluttonKnobs](r.cfg.Dyn).HotActorProb
 	r.users.Range(func(_, val any) bool {
 		u := val.(*gluttonUser)
 		for _, a := range u.actors {
+			if a.uncreated || (hotProb != 0 && !a.everResumed) {
+				continue
+			}
 			if a.actorRunning {
 				if dynconfig.Get[gluttonKnobs](r.cfg.Dyn).LifecycleMode == dynconfig.LifecycleModeSync {
 					_ = a.suspend(ctx)
@@ -286,12 +311,29 @@ type gluttonUser struct {
 	nextIdx int
 }
 
-// nextActor returns the current actor and advances the round-robin cursor.
-// Returns nil only if the VU started with zero actors (startUser guarantees
-// at least one on success).
+// nextActor returns the next actor for this VU: when HotActorProb is 0 (default),
+// it advances the deterministic round-robin cursor; when HotActorProb != 0, it
+// ensures the initial-set actor (slot 0) is resumed once before drawing either
+// uniformly at random across u.actors (HotActorProb < 0) or with bias
+// HotActorProb on u.actors[0] and (1 - HotActorProb) uniformly across u.actors[1:].
 func (u *gluttonUser) nextActor() *gluttonActor {
 	if len(u.actors) == 0 {
 		return nil
+	}
+	if len(u.actors) > 1 {
+		prob := dynconfig.Get[gluttonKnobs](u.actors[0].cfg.Dyn).HotActorProb
+		if prob != 0 {
+			if !u.actors[0].everResumed {
+				return u.actors[0]
+			}
+			if prob < 0 {
+				return u.actors[rand.IntN(len(u.actors))]
+			}
+			if rand.Float64() < prob {
+				return u.actors[0]
+			}
+			return u.actors[1+rand.IntN(len(u.actors)-1)]
+		}
 	}
 	a := u.actors[u.nextIdx]
 	u.nextIdx = (u.nextIdx + 1) % len(u.actors)
@@ -332,7 +374,9 @@ func (u *gluttonUser) replaceActor(ctx context.Context, broken *gluttonActor) {
 type gluttonActor struct {
 	cfg          *userclass.Config
 	actorName    string
+	uncreated    bool
 	firstResume  bool
+	everResumed  bool
 	actorRunning bool
 	ramFilled    bool
 	cpuLoaded    bool
@@ -488,6 +532,7 @@ func (u *gluttonActor) resume(ctx context.Context) error {
 	}
 	u.firstResume = false
 	u.resumes++
+	u.everResumed = true
 	u.actorRunning = true
 	u.noteSuccess()
 	return nil
