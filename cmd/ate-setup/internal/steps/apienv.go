@@ -376,6 +376,7 @@ func (e *Env) applyWithAPIServerEnvHash(ctx context.Context, manifest []byte) er
 		log.Warnf("%s", msg)
 	}
 	applyWorkloadScaleOverrides(objs, e.Cfg.Size100(), e.Cfg.FakeDataPlane)
+	applyWorkloadEnvOverrides(objs, e.Cfg.ScriptEnv())
 	return e.Kube.Apply(ctx, objs)
 }
 

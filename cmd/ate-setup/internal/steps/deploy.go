@@ -30,6 +30,7 @@ import (
 	"go.ate.dev/substrate/cmd/ate-setup/internal/config"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/kube"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/log"
+	"go.ate.dev/substrate/internal/sizing"
 )
 
 // crdGVK is the kind of a CustomResourceDefinition.
@@ -554,6 +555,7 @@ func (e *Env) DeployAteController(ctx context.Context) error {
 		return err
 	}
 	applyWorkloadScaleOverrides(objs, e.Cfg.Size100(), e.Cfg.FakeDataPlane)
+	applyWorkloadEnvOverrides(objs, e.Cfg.ScriptEnv())
 	otelChanged, err := e.applyOtelConfig(ctx)
 	if err != nil {
 		return err
@@ -703,6 +705,7 @@ func (e *Env) DeployAtelet(ctx context.Context) error {
 		return err
 	}
 	applyWorkloadScaleOverrides(objs, e.Cfg.Size100(), e.Cfg.FakeDataPlane)
+	applyWorkloadEnvOverrides(objs, e.Cfg.ScriptEnv())
 	otelChanged, err := e.applyOtelConfig(ctx)
 	if err != nil {
 		return err
@@ -1069,4 +1072,80 @@ func setContainerCommandConcurrency(c map[string]any, workers string) {
 	}
 	cmd = append(cmd, "--concurrency", workers)
 	_ = unstructured.SetNestedStringSlice(c, cmd, "command")
+}
+
+// applyWorkloadEnvOverrides forwards opt-in burst-floor, microVM differential
+// snapshot, and snapshot-detach environment variables from scriptEnv into
+// ate-controller and atelet pod templates before server-side apply. When none
+// of the recognized variables are set, objs are left untouched.
+func applyWorkloadEnvOverrides(objs []*unstructured.Unstructured, scriptEnv []string) {
+	controllerEnv := make(map[string]string)
+	ateletEnv := make(map[string]string)
+	for _, entry := range scriptEnv {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || v == "" {
+			continue
+		}
+		switch k {
+		case sizing.EnvEnableActorCPUBurstFloor, sizing.EnvActorCPULimitFloor, "ATEWORKER_MICROVM_DIFF_SNAPSHOT":
+			controllerEnv[k] = v
+		case "ATELET_SNAPSHOT_DETACH_DELAY":
+			ateletEnv[k] = v
+		}
+	}
+	if len(controllerEnv) == 0 && len(ateletEnv) == 0 {
+		return
+	}
+	for _, obj := range objs {
+		kind := obj.GetKind()
+		name := obj.GetName()
+		switch {
+		case kind == "Deployment" && name == "ate-controller" && len(controllerEnv) > 0:
+			mutatePodContainers(obj, func(cname string, c map[string]any) {
+				if cname == "ate-controller" {
+					mergeContainerEnv(c, controllerEnv)
+				}
+			})
+		case kind == "DaemonSet" && name == "atelet" && len(ateletEnv) > 0:
+			mutatePodContainers(obj, func(cname string, c map[string]any) {
+				if cname == "atelet" {
+					mergeContainerEnv(c, ateletEnv)
+				}
+			})
+		}
+	}
+}
+
+// mergeContainerEnv merges env into an unstructured container's env slice in
+// sorted key order, updating existing entries by name or appending new ones.
+func mergeContainerEnv(c map[string]any, env map[string]string) {
+	if len(env) == 0 {
+		return
+	}
+	existing, _, _ := unstructured.NestedSlice(c, "env")
+	indexByName := make(map[string]int, len(existing))
+	for i, raw := range existing {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, _ := m["name"].(string); name != "" {
+			indexByName[name] = i
+		}
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		entry := map[string]any{"name": k, "value": env[k]}
+		if idx, ok := indexByName[k]; ok {
+			existing[idx] = entry
+		} else {
+			indexByName[k] = len(existing)
+			existing = append(existing, entry)
+		}
+	}
+	_ = unstructured.SetNestedSlice(c, existing, "env")
 }

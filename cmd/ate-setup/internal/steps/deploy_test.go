@@ -984,3 +984,71 @@ func TestApplyWorkloadScaleOverrides(t *testing.T) {
 		t.Errorf("size100 atelet terminationGracePeriodSeconds = %v (%T), want manifest default 330", got, got)
 	}
 }
+
+func TestApplyWorkloadEnvOverrides(t *testing.T) {
+	e := &Env{Cfg: &config.Config{Root: repoRoot(t), Router: config.RouterEnvoy}}
+	manifest, err := e.render(e.Cfg.Path(SystemOverlay(e.Cfg)))
+	if err != nil {
+		t.Fatalf("render system overlay: %v", err)
+	}
+	objs, err := kube.DecodeManifestBytes(manifest)
+	if err != nil {
+		t.Fatalf("decode system overlay: %v", err)
+	}
+
+	applyWorkloadEnvOverrides(objs, []string{
+		"UNRELATED=ignored",
+		"ATE_ENABLE_ACTOR_CPU_BURST_FLOOR=true",
+		"ATE_ACTOR_CPU_LIMIT_FLOOR=1000m",
+		"ATEWORKER_MICROVM_DIFF_SNAPSHOT=true",
+		"ATELET_SNAPSHOT_DETACH_DELAY=30m",
+	})
+
+	envMap := func(obj *unstructured.Unstructured, cname string) map[string]string {
+		t.Helper()
+		containers, _, _ := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
+		for _, raw := range containers {
+			c, ok := raw.(map[string]any)
+			if !ok || c["name"] != cname {
+				continue
+			}
+			envs, _, _ := unstructured.NestedSlice(c, "env")
+			out := make(map[string]string, len(envs))
+			for _, eRaw := range envs {
+				m, ok := eRaw.(map[string]any)
+				if !ok {
+					continue
+				}
+				name, _ := m["name"].(string)
+				val, _ := m["value"].(string)
+				if name != "" {
+					out[name] = val
+				}
+			}
+			return out
+		}
+		t.Fatalf("%s has no container %q", kube.Describe(obj), cname)
+		return nil
+	}
+
+	ctrlEnv := envMap(findObject(objs, "Deployment", "ate-controller"), "ate-controller")
+	if ctrlEnv["ATE_ENABLE_ACTOR_CPU_BURST_FLOOR"] != "true" ||
+		ctrlEnv["ATE_ACTOR_CPU_LIMIT_FLOOR"] != "1000m" ||
+		ctrlEnv["ATEWORKER_MICROVM_DIFF_SNAPSHOT"] != "true" {
+		t.Errorf("ate-controller env = %v, want burst floor and diff snapshot vars", ctrlEnv)
+	}
+	if _, ok := ctrlEnv["UNRELATED"]; ok {
+		t.Errorf("ate-controller env unexpectedly forwarded UNRELATED: %v", ctrlEnv)
+	}
+
+	ateletEnv := envMap(findObject(objs, "DaemonSet", "atelet"), "atelet")
+	if ateletEnv["ATELET_SNAPSHOT_DETACH_DELAY"] != "30m" {
+		t.Errorf("atelet env = %v, want ATELET_SNAPSHOT_DETACH_DELAY=30m", ateletEnv)
+	}
+	if _, ok := ateletEnv["ATE_ENABLE_ACTOR_CPU_BURST_FLOOR"]; ok {
+		t.Errorf("atelet env unexpectedly got burst floor var: %v", ateletEnv)
+	}
+	if _, ok := ateletEnv["ATEWORKER_MICROVM_DIFF_SNAPSHOT"]; ok {
+		t.Errorf("atelet env unexpectedly got diff snapshot var: %v", ateletEnv)
+	}
+}

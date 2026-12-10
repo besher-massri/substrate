@@ -31,6 +31,7 @@ import (
 	"go.ate.dev/substrate/internal/deviceplugin"
 	"go.ate.dev/substrate/internal/installdefaults"
 	"go.ate.dev/substrate/internal/nodepath"
+	"go.ate.dev/substrate/internal/sizing"
 	"go.ate.dev/substrate/internal/workercapacity"
 )
 
@@ -114,11 +115,44 @@ const (
 	workerCapacityVolume        = "worker-capacity"
 )
 
+// envMicroVMDiffSnapshot enables opt-in differential microVM memory checkpoint
+// writes in ateworker-microvm.
+const envMicroVMDiffSnapshot = "ATEWORKER_MICROVM_DIFF_SNAPSHOT"
+
+// WorkerPassthroughEnv extracts opt-in actor CPU burst-floor and differential
+// microVM snapshot environment variables from environ in sorted key order so
+// the controller can propagate them to worker pods.
+func WorkerPassthroughEnv(environ []string) []corev1.EnvVar {
+	byName := make(map[string]string)
+	for _, entry := range environ {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || v == "" {
+			continue
+		}
+		if k == sizing.EnvEnableActorCPUBurstFloor || k == sizing.EnvActorCPULimitFloor || k == envMicroVMDiffSnapshot {
+			byName[k] = v
+		}
+	}
+	if len(byName) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(byName))
+	for k := range byName {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make([]corev1.EnvVar, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, corev1.EnvVar{Name: k, Value: byName[k]})
+	}
+	return out
+}
+
 // buildDeploymentApplyConfig constructs the SSA apply configuration for the
 // Deployment managed by a WorkerPool. Only fields owned by this controller
-// are declared here. otel and pprof are propagated to the worker container
-// (see workerContainerEnv).
-func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, pprof WorkerPprofSettings, systemNamespace, ateletServiceAccount, routerServiceAccount, dnsEgressPolicy string, previewGates []string) *appsv1ac.DeploymentApplyConfiguration {
+// are declared here. otel, pprof, and passthroughEnv are propagated to the
+// worker container (see workerContainerEnv).
+func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, pprof WorkerPprofSettings, systemNamespace, ateletServiceAccount, routerServiceAccount, dnsEgressPolicy string, previewGates []string, passthroughEnv ...corev1.EnvVar) *appsv1ac.DeploymentApplyConfiguration {
 	labels := map[string]string{}
 	annotations := map[string]string{}
 	if wp.Spec.Template != nil {
@@ -188,7 +222,7 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, p
 				WithPath("/readyz").
 				WithPort(intstr.FromString("readyz")))).
 		WithSecurityContext(workerSecurityContext(wp.Spec.DefaultSandboxClass())).
-		WithEnv(workerContainerEnv(otel, pprof)...).
+		WithEnv(workerContainerEnv(otel, pprof, passthroughEnv...)...).
 		WithVolumeMounts(
 			corev1ac.VolumeMount().
 				WithName(workerCapacityVolume).
@@ -298,7 +332,7 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, p
 // exports through atelet's relay whenever atelet has a collector, and adds the
 // OTLP endpoint only when one is configured. Every ref precedes
 // OTEL_RESOURCE_ATTRIBUTES so its $(...) substitutions resolve.
-func workerContainerEnv(otel workerOTelSettings, pprof WorkerPprofSettings) []*corev1ac.EnvVarApplyConfiguration {
+func workerContainerEnv(otel workerOTelSettings, pprof WorkerPprofSettings, passthroughEnv ...corev1.EnvVar) []*corev1ac.EnvVarApplyConfiguration {
 	// The pool pair also labels every usage record. A worker pod runs in its
 	// WorkerPool's namespace.
 	envs := []*corev1ac.EnvVarApplyConfiguration{
@@ -368,6 +402,21 @@ func workerContainerEnv(otel workerOTelSettings, pprof WorkerPprofSettings) []*c
 			envs = append(envs, corev1ac.EnvVar().
 				WithName("ATE_PPROF_BLOCK_RATE").
 				WithValue(strconv.Itoa(pprof.BlockRate)))
+		}
+	}
+	if len(passthroughEnv) > 0 {
+		seen := make(map[string]bool, len(envs))
+		for _, ev := range envs {
+			if ev.Name != nil {
+				seen[*ev.Name] = true
+			}
+		}
+		for _, pe := range passthroughEnv {
+			if pe.Name == "" || pe.Value == "" || seen[pe.Name] {
+				continue
+			}
+			seen[pe.Name] = true
+			envs = append(envs, corev1ac.EnvVar().WithName(pe.Name).WithValue(pe.Value))
 		}
 	}
 	return envs

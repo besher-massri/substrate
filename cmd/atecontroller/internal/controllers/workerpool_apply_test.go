@@ -37,6 +37,7 @@ import (
 	"go.ate.dev/substrate/internal/installdefaults"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/sizing"
 	"go.ate.dev/substrate/internal/testgolden"
 	"go.ate.dev/substrate/internal/workercapacity"
 )
@@ -1367,5 +1368,46 @@ func TestWorkerPodTemplateGolden(t *testing.T) {
 			}
 			testgolden.Check(t, testCase.goldenFile, append(renderedTemplate, '\n'))
 		})
+	}
+}
+
+func TestWorkerPassthroughEnv(t *testing.T) {
+	got := WorkerPassthroughEnv([]string{
+		"UNRELATED=1",
+		"ATEWORKER_LEGACY_IGNORED=1",
+		envMicroVMDiffSnapshot + "=true",
+		sizing.EnvEnableActorCPUBurstFloor + "=true",
+		sizing.EnvActorCPULimitFloor + "=1000m",
+		"EMPTY=",
+	})
+	want := []corev1.EnvVar{
+		{Name: envMicroVMDiffSnapshot, Value: "true"},
+		{Name: sizing.EnvActorCPULimitFloor, Value: "1000m"},
+		{Name: sizing.EnvEnableActorCPUBurstFloor, Value: "true"},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("WorkerPassthroughEnv mismatch (-want +got):\n%s", diff)
+	}
+
+	c := buildDeploymentApplyConfig(
+		testWorkerPoolApplyConfig(nil),
+		workerOTelSettings{},
+		WorkerPprofSettings{},
+		installdefaults.SystemNamespace,
+		installdefaults.AteletServiceAccount,
+		installdefaults.RouterServiceAccount,
+		egresspolicy.DNSEgressPolicyEnforceInAtunnel,
+		nil,
+		append(got, corev1.EnvVar{Name: "POD_UID", Value: "override-blocked"})...,
+	).Spec.Template.Spec.Containers[0]
+	env := envByName(c.Env)
+	for _, ev := range want {
+		info, ok := env[ev.Name]
+		if !ok || info.value != ev.Value {
+			t.Errorf("worker container env %s = %q (ok=%v), want %q", ev.Name, info.value, ok, ev.Value)
+		}
+	}
+	if info := env["POD_UID"]; info.value != "" {
+		t.Errorf("built-in POD_UID was overridden: %+v", info)
 	}
 }

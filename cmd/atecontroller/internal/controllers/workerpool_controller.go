@@ -94,6 +94,9 @@ type WorkerPoolReconciler struct {
 	// PreviewGates are the names of the controller's enabled preview gates,
 	// propagated to worker pods.
 	PreviewGates []string
+	// PassthroughEnv holds opt-in actor CPU burst-floor environment variables
+	// forwarded from atecontroller to worker pods.
+	PassthroughEnv []corev1.EnvVar
 	// Recorder emits a Normal event each time a pool's SandboxConfig
 	// changes, and a Warning event when a class stops resolving.
 	Recorder events.EventRecorder
@@ -345,7 +348,7 @@ func (r *WorkerPoolReconciler) applyDeployment(ctx context.Context, wp *atev1.Wo
 		LogsExporter:         r.OTelLogsExporter,
 		TracesExporter:       r.OTelTracesExporter,
 		MetricsExporter:      r.OTelMetricsExporter,
-	}, r.WorkerPprof, r.SystemNamespace, r.AteletServiceAccount, r.RouterServiceAccount, r.DNSEgressPolicy, r.PreviewGates)
+	}, r.WorkerPprof, r.SystemNamespace, r.AteletServiceAccount, r.RouterServiceAccount, r.DNSEgressPolicy, r.PreviewGates, r.PassthroughEnv...)
 	if err := r.Apply(ctx, depAC, client.FieldOwner(workerPoolFieldOwner), client.ForceOwnership); err != nil {
 		return fmt.Errorf("failed to apply Deployment: %w", err)
 	}

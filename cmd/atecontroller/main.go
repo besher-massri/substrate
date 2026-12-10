@@ -286,6 +286,7 @@ func main() {
 		RouterServiceAccount: *routerServiceAccount,
 		DNSEgressPolicy:      *dnsEgressPolicy,
 		PreviewGates:         previewGates.Enabled(),
+		PassthroughEnv:       controllers.WorkerPassthroughEnv(os.Environ()),
 		Recorder:             mgr.GetEventRecorder("workerpool-controller"),
 		APIReader:            mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
