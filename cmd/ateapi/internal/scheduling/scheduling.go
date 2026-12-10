@@ -122,9 +122,15 @@ type Scheduler interface {
 	HasRoom(worker *ateapi.Worker, constraints Constraints) bool
 }
 
-// WorkerSource provides the whole fleet of workers.
+// WorkerSource provides read access to the worker fleet.
 type WorkerSource interface {
+	// Workers returns a snapshot of all known workers in the fleet.
 	Workers() ([]*ateapi.Worker, error)
+
+	// WorkersByNode returns all known workers running on node, regardless of
+	// state, or an empty slice when node is empty or has no workers. Returns an
+	// error if the underlying source is not ready.
+	WorkersByNode(node string) ([]*ateapi.Worker, error)
 }
 
 type scheduler struct {
@@ -166,17 +172,44 @@ func New(source WorkerSource, opts ...Option) Scheduler {
 // compute-resource utilization. Spreading across the warm pool avoids hotspots
 // until autoscaling reclaims idle workers.
 func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Placement, error) {
-	workers, err := s.source.Workers()
-	if err != nil {
-		return Placement{}, fmt.Errorf("while listing workers: %w", err)
-	}
-
 	buf := s.pool.Get().(*[]int32)
-	candidates, bestFidelity := filter(*buf, workers, constraints)
+	candidates := (*buf)[:0]
+	var (
+		workers      []*ateapi.Worker
+		bestFidelity ateapi.SnapshotFidelity
+	)
 	defer func() {
 		*buf = candidates[:0]
 		s.pool.Put(buf)
 	}()
+
+	if constraints.PreferredNode != "" {
+		// 1. O(1) lookup of workers on PreferredNode at SNAPSHOT_FIDELITY_MEMORY.
+		// In the common warm-resume case, one has room and Schedule avoids
+		// copying or scanning the rest of the fleet.
+		nodeWorkers, err := s.source.WorkersByNode(constraints.PreferredNode)
+		if err != nil {
+			return Placement{}, fmt.Errorf("while listing workers: %w", err)
+		}
+		candidates, bestFidelity = scan(candidates, nodeWorkers, constraints, constraints.PreferredNode, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY)
+		if len(candidates) > 0 {
+			workers = nodeWorkers
+		}
+	}
+	if len(candidates) == 0 {
+		// 2. Scan the full fleet at MinFidelity when PreferredNode is unset or
+		// has no worker with room at SNAPSHOT_FIDELITY_MEMORY.
+		var err error
+		workers, err = s.source.Workers()
+		if err != nil {
+			return Placement{}, fmt.Errorf("while listing workers: %w", err)
+		}
+		if constraints.PreferredNode == "" {
+			candidates, bestFidelity = filter(candidates, workers, constraints)
+		} else {
+			candidates, bestFidelity = scan(candidates, workers, constraints, "", constraints.effectiveMinFidelity())
+		}
+	}
 	if len(candidates) == 0 {
 		if doesNotFit(workers, constraints) {
 			return Placement{}, ErrDoesNotFit

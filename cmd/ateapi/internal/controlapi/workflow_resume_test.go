@@ -4163,3 +4163,16 @@ func TestAssignWorkerAttempt_RequiredCapabilities(t *testing.T) {
 type staticFleet []*ateapi.Worker
 
 func (f staticFleet) Workers() ([]*ateapi.Worker, error) { return f, nil }
+
+func (f staticFleet) WorkersByNode(node string) ([]*ateapi.Worker, error) {
+	if node == "" {
+		return nil, nil
+	}
+	var out []*ateapi.Worker
+	for _, w := range f {
+		if w.GetNodeName() == node {
+			out = append(out, w)
+		}
+	}
+	return out, nil
+}
