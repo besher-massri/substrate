@@ -970,7 +970,7 @@ func (e *Env) waitOtelConsumers(ctx context.Context, skipWait ...string) error {
 		if !exists {
 			continue
 		}
-		if err := e.Kube.RolloutStatus(ctx, kube.KindDeployment, e.Namespace(), name, e.Cfg.RolloutTimeout); err != nil {
+		if err := e.Kube.RolloutStatus(ctx, kube.KindDeployment, e.Namespace(), name, e.rolloutTimeout()); err != nil {
 			return err
 		}
 	}
@@ -980,7 +980,7 @@ func (e *Env) waitOtelConsumers(ctx context.Context, skipWait ...string) error {
 			return err
 		}
 		if exists {
-			if err := e.Kube.RolloutStatus(ctx, kube.KindDaemonSet, e.Namespace(), "atelet", e.Cfg.RolloutTimeout); err != nil {
+			if err := e.Kube.RolloutStatus(ctx, kube.KindDaemonSet, e.Namespace(), "atelet", e.rolloutTimeout()); err != nil {
 				return err
 			}
 		}
