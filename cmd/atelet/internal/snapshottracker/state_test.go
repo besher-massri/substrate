@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"go.ate.dev/substrate/cmd/atelet/internal/actordirs"
 	"go.ate.dev/substrate/cmd/atelet/internal/ateletpath"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"google.golang.org/protobuf/proto"
@@ -173,4 +174,55 @@ func TestMigrateSnapshotStateFilesWithNothingToMove(t *testing.T) {
 		t.Fatalf("MigrateSnapshotStateFiles() = %v, want nil with no state file to move", err)
 	}
 	assertNotExist(t, ateletpath.ActorSnapshotStateFile(trackedActorUID))
+}
+
+// An in-place upgrade from pre-sharding flat <SnapshotsDir>/<uid> directories
+// moves each actor's snapshot payloads into <SnapshotsDir>/<uid[:2]>/<uid> so
+// localSnapshotBootCheck finds LatestLocal, and detach cleanup removes both
+// sharded and any lingering legacy snapshot directories.
+func TestMigrateLegacyUnshardedSnapshotDirAndCleanup(t *testing.T) {
+	useTempNodeDirs(t)
+	if err := os.MkdirAll(ateletpath.ActorPath(trackedActorUID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyDir := ateletpath.LegacyActorSnapshotPath(trackedActorUID)
+	legacyPayload := filepath.Join(legacyDir, "s-legacy", "pages.img")
+	if err := os.MkdirAll(filepath.Dir(legacyPayload), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPayload, []byte("snapshot-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ref := testRef("s-legacy", 1, time.Now())
+	data, err := json.Marshal(actorSnapshotsRecord{LatestLocal: &ref})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, filepath.Base(ateletpath.NextSnapshotStateFile(trackedActorUID))), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := MigrateSnapshotStateFiles(); err != nil {
+		t.Fatalf("MigrateSnapshotStateFiles() = %v", err)
+	}
+
+	assertNotExist(t, legacyDir)
+	shardedPayload := filepath.Join(ateletpath.ActorSnapshotPath(trackedActorUID), "s-legacy", "pages.img")
+	if got, err := os.ReadFile(shardedPayload); err != nil || string(got) != "snapshot-bytes" {
+		t.Fatalf("sharded payload %s = (%q, %v), want (snapshot-bytes, nil)", shardedPayload, got, err)
+	}
+	if got := uuidOf(newTracker(t).State(trackedActorUID).GetLatestLocal()); got != "s-legacy" {
+		t.Fatalf("latest_local after migration = %q, want s-legacy", got)
+	}
+
+	// Verify actordirs.RemoveActorFilesExceptState cleans both sharded and any
+	// lingering legacy snapshot directory on detach.
+	if err := os.MkdirAll(filepath.Join(legacyDir, "stale"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := actordirs.New(nil).RemoveActorFilesExceptState(t.Context(), trackedActorUID); err != nil {
+		t.Fatalf("RemoveActorFilesExceptState: %v", err)
+	}
+	assertNotExist(t, ateletpath.ActorSnapshotPath(trackedActorUID))
+	assertNotExist(t, legacyDir)
 }

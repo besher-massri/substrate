@@ -35,9 +35,10 @@ var (
 	ImageCacheDir = filepath.Join(nodepath.BasePath, "image-cache")
 
 	// SnapshotScratchDir holds short-lived directories for snapshot manifests
-	// moved through the object-store plugin. It lives under BasePath, which the
-	// node plugin shares with atelet.
-	SnapshotScratchDir = filepath.Join(nodepath.BasePath, "snapshot-scratch")
+	// moved through the object-store plugin. It lives under SnapshotsDir, which
+	// the node plugin shares with atelet, so cached manifest links stay on the
+	// same mount when SnapshotsDir is mounted on a dedicated filesystem.
+	SnapshotScratchDir = filepath.Join(nodepath.SnapshotsDir, ".snapshot-scratch")
 
 	// SandboxAssetCacheDir is the node-local sandbox asset cache (see
 	// cmd/atelet/internal/filecache): runsc releases, micro-VM kernels, VMMs
@@ -111,8 +112,28 @@ func ActorPath(actorUID string) string {
 
 // ActorSnapshotPath is the actor's snapshot staging directory, which may be on
 // a different filesystem from ActorPath. Checkpoints link and rename files
-// between its subdirectories, so they must stay on one filesystem.
+// between its subdirectories, so they must stay on one filesystem. Directories
+// are sharded by a two-character prefix of actorUID so a node hosting tens of
+// thousands of local snapshots on tmpfs does not contend on a single flat
+// parent directory inode lock.
 func ActorSnapshotPath(actorUID string) string {
+	if len(actorUID) >= 2 {
+		return filepath.Join(
+			nodepath.SnapshotsDir,
+			actorUID[:2],
+			actorUID,
+		)
+	}
+	return filepath.Join(
+		nodepath.SnapshotsDir,
+		actorUID,
+	)
+}
+
+// LegacyActorSnapshotPath returns the pre-sharding flat snapshot directory path
+// directly under nodepath.SnapshotsDir so startup migration and detach cleanup
+// can seamlessly handle actors left behind by an in-place upgrade.
+func LegacyActorSnapshotPath(actorUID string) string {
 	return filepath.Join(
 		nodepath.SnapshotsDir,
 		actorUID,

@@ -145,15 +145,80 @@ func MigrateSnapshotStateFiles() error {
 		if !entry.IsDir() || ateletpath.IsInternalDir(entry.Name()) {
 			continue
 		}
-		if err := migrateSnapshotStateFile(entry.Name()); err != nil {
+		entryDir := filepath.Join(nodepath.SnapshotsDir, entry.Name())
+		if len(entry.Name()) == 2 {
+			subEntries, err := os.ReadDir(entryDir)
+			if err != nil {
+				return fmt.Errorf("while listing %s: %w", entryDir, err)
+			}
+			for _, sub := range subEntries {
+				if !sub.IsDir() {
+					continue
+				}
+				if err := migrateSnapshotStateFileAt(sub.Name(), filepath.Join(entryDir, sub.Name())); err != nil {
+					return err
+				}
+			}
+		}
+		if err := migrateSnapshotStateFileAt(entry.Name(), entryDir); err != nil {
 			return err
+		}
+		if len(entry.Name()) > 2 {
+			if err := migrateLegacySnapshotDir(entry.Name(), entryDir); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-func migrateSnapshotStateFile(actorUID string) error {
-	from := ateletpath.NextSnapshotStateFile(actorUID)
+// migrateLegacySnapshotDir moves an unsharded <SnapshotsDir>/<actorUID>
+// directory left behind by a pre-sharding release into its 256-way sharded
+// location <SnapshotsDir>/<actorUID[:2]>/<actorUID> via a same-mount rename.
+func migrateLegacySnapshotDir(actorUID, legacyDir string) error {
+	dstDir := ateletpath.ActorSnapshotPath(actorUID)
+	if dstDir == legacyDir {
+		return nil
+	}
+	if _, err := os.Stat(legacyDir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("while checking legacy snapshot dir %s: %w", legacyDir, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dstDir), 0o700); err != nil {
+		return fmt.Errorf("while creating shard bucket %s: %w", filepath.Dir(dstDir), err)
+	}
+	if err := os.Rename(legacyDir, dstDir); err == nil {
+		slog.Info("Moved legacy unsharded snapshot directory into shard bucket",
+			slog.String("actorUID", actorUID), slog.String("from", legacyDir), slog.String("to", dstDir))
+		return nil
+	} else if !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
+		return fmt.Errorf("while migrating legacy snapshot dir %s to %s: %w", legacyDir, dstDir, err)
+	}
+	// Destination already exists (for example after an interrupted upgrade):
+	// move any remaining entries into dstDir and remove legacyDir once empty.
+	children, err := os.ReadDir(legacyDir)
+	if err != nil {
+		return fmt.Errorf("while reading legacy snapshot dir %s: %w", legacyDir, err)
+	}
+	for _, child := range children {
+		src := filepath.Join(legacyDir, child.Name())
+		dst := filepath.Join(dstDir, child.Name())
+		if _, statErr := os.Stat(dst); statErr == nil {
+			continue
+		}
+		if err := os.Rename(src, dst); err != nil && !errors.Is(err, syscall.EEXIST) && !errors.Is(err, syscall.ENOTEMPTY) {
+			return fmt.Errorf("while moving %s to %s: %w", src, dst, err)
+		}
+	}
+	if err := os.Remove(legacyDir); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
+		slog.Warn("Failed to remove legacy snapshot directory after merge", slog.String("actorUID", actorUID), slog.Any("err", err))
+	}
+	return nil
+}
+
+func migrateSnapshotStateFileAt(actorUID, snapDir string) error {
+	from := filepath.Join(snapDir, filepath.Base(ateletpath.NextSnapshotStateFile(actorUID)))
 	data, err := os.ReadFile(from)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -178,7 +243,7 @@ func migrateSnapshotStateFile(actorUID string) error {
 	if err := os.Remove(from); err != nil {
 		return fmt.Errorf("while removing %s: %w", from, err)
 	}
-	if err := os.Remove(ateletpath.ActorSnapshotPath(actorUID)); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
+	if err := os.Remove(snapDir); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
 		slog.Warn("Failed to remove the actor's empty snapshot directory", slog.String("actorUID", actorUID), slog.Any("err", err))
 	}
 	return nil

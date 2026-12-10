@@ -158,6 +158,11 @@ func (m *Manager) RemoveActorFilesExceptState(ctx context.Context, actorUID stri
 	} else if err := os.RemoveAll(snapshotPath); err != nil {
 		return fmt.Errorf("while deleting actor snapshot dir: %w", err)
 	}
+	if legacy := ateletpath.LegacyActorSnapshotPath(actorUID); legacy != ateletpath.ActorSnapshotPath(actorUID) {
+		if err := os.RemoveAll(legacy); err != nil {
+			return fmt.Errorf("while deleting legacy actor snapshot dir: %w", err)
+		}
+	}
 	actorDir := ateletpath.ActorPath(actorUID)
 	stateFile := filepath.Base(ateletpath.ActorSnapshotStateFile(actorUID))
 	sandboxAssetsDir := filepath.Base(ateletpath.SandboxAssetsDir(actorUID))

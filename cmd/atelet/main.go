@@ -132,16 +132,40 @@ var (
 	drainDelay   = pflag.Duration("drain-delay", 0, "How long to keep accepting new RPCs after SIGTERM before starting the gRPC drain.")
 	drainTimeout = pflag.Duration("drain-timeout", 5*time.Minute, "Deadline for the graceful gRPC drain on shutdown. In-flight RPCs still running past it are forcefully cancelled.")
 
-	objectStorePluginSocket   = pflag.String("objectstore-plugin-socket", "/run/objectstore-plugin/node.sock", "Unix socket of the node object-store plugin that external snapshots are fetched and uploaded through, and every sandbox asset is fetched through. A gs:// asset the plugin cannot serve is then read anonymously.")
-	snapshotUploadDelay       = pflag.Duration("snapshot-upload-delay", snapshottracker.DefaultUploadDelay, "How long after an actor's oldest snapshot not yet in object storage was taken atelet uploads the actor's latest local snapshot in the background; later while an upload is in progress or failing.")
-	snapshotDetachDelay       = pflag.Duration("snapshot-detach-delay", snapshottracker.DefaultDetachDelay, "How long an actor stays suspended on this node, its latest snapshot kept locally, before atelet detaches it in the background.")
-	snapshotUploadTimeout     = pflag.Duration("snapshot-upload-timeout", snapshottracker.DefaultUploadTimeout, "How long one snapshot upload, background or part of a detach, may run before atelet cancels and retries it, on top of the time the snapshot takes at --snapshot-upload-est-throughput-mib. Each consecutive failure doubles the next attempt's timeout, to at most 8 times the first's. 0 turns the timeout off.")
-	snapshotUploadEstMiBps    = pflag.Int("snapshot-upload-est-throughput-mib", snapshottracker.DefaultUploadEstThroughput>>20, "Estimated snapshot upload throughput, in MiB per second of the snapshot's allocated size: each upload attempt may run --snapshot-upload-timeout plus the time the snapshot takes at this rate. 0 adds no time for the snapshot's size.")
-	snapshotUploadWorkers     = pflag.Int("snapshot-upload-workers", snapshottracker.DefaultUploadWorkers, "How many background snapshot uploads atelet runs at once.")
-	snapshotDetachWorkers     = pflag.Int("snapshot-detach-workers", snapshottracker.DefaultDetachWorkers, "How many background detaches atelet runs at once.")
-	snapshotReportWorkers     = pflag.Int("snapshot-report-workers", snapshottracker.DefaultReportWorkers, "How many background snapshot state reports atelet runs at once.")
-	snapshotReportGiveUpAfter = pflag.Duration("snapshot-report-give-up-after", snapshottracker.DefaultReportGiveUpAfter, "How long after a background upload or detach atelet keeps retrying a failed snapshot state report before giving up on it.")
+	objectStorePluginSocket       = pflag.String("objectstore-plugin-socket", "/run/objectstore-plugin/node.sock", "Unix socket of the node object-store plugin that external snapshots are fetched and uploaded through, and every sandbox asset is fetched through. A gs:// asset the plugin cannot serve is then read anonymously.")
+	snapshotUploadDelay           = pflag.Duration("snapshot-upload-delay", snapshottracker.DefaultUploadDelay, "How long after an actor's oldest snapshot not yet in object storage was taken atelet uploads the actor's latest local snapshot in the background; later while an upload is in progress or failing.")
+	snapshotDetachDelay           = pflag.Duration("snapshot-detach-delay", snapshottracker.DefaultDetachDelay, "How long an actor stays suspended on this node, its latest snapshot kept locally, before atelet detaches it in the background (also configurable via ATELET_SNAPSHOT_DETACH_DELAY when the flag is unset).")
+	snapshotUploadTimeout         = pflag.Duration("snapshot-upload-timeout", snapshottracker.DefaultUploadTimeout, "How long one snapshot upload, background or part of a detach, may run before atelet cancels and retries it, on top of the time the snapshot takes at --snapshot-upload-est-throughput-mib. Each consecutive failure doubles the next attempt's timeout, to at most 8 times the first's. 0 turns the timeout off.")
+	snapshotUploadEstMiBps        = pflag.Int("snapshot-upload-est-throughput-mib", snapshottracker.DefaultUploadEstThroughput>>20, "Estimated snapshot upload throughput, in MiB per second of the snapshot's allocated size: each upload attempt may run --snapshot-upload-timeout plus the time the snapshot takes at this rate. 0 adds no time for the snapshot's size.")
+	snapshotUploadWorkers         = pflag.Int("snapshot-upload-workers", snapshottracker.DefaultUploadWorkers, "How many background snapshot uploads atelet runs at once.")
+	snapshotDetachWorkers         = pflag.Int("snapshot-detach-workers", snapshottracker.DefaultDetachWorkers, "How many background detaches atelet runs at once.")
+	snapshotReportWorkers         = pflag.Int("snapshot-report-workers", snapshottracker.DefaultReportWorkers, "How many background snapshot state reports atelet runs at once.")
+	snapshotReportGiveUpAfter     = pflag.Duration("snapshot-report-give-up-after", snapshottracker.DefaultReportGiveUpAfter, "How long after a background upload or detach atelet keeps retrying a failed snapshot state report before giving up on it.")
+	snapshotPressureHighWatermark = pflag.Float64("snapshot-pressure-high-watermark", snapshottracker.DefaultMemoryPressureHighWatermark, "Fraction of the local snapshot filesystem capacity in [0, 1] at or above which atelet evicts the oldest idle local snapshots in LRU order. 0 disables memory-pressure eviction.")
+	snapshotPressureLowWatermark  = pflag.Float64("snapshot-pressure-low-watermark", snapshottracker.DefaultMemoryPressureLowWatermark, "Target fraction of the local snapshot filesystem capacity in [0, 1] to which atelet trims idle local snapshots once usage reaches --snapshot-pressure-high-watermark.")
+	snapshotPressureInterval      = pflag.Duration("snapshot-pressure-interval", snapshottracker.DefaultMemoryPressureInterval, "How often atelet checks local snapshot filesystem usage for memory pressure. 0 disables memory-pressure eviction.")
 )
+
+const snapshotDetachDelayEnv = "ATELET_SNAPSHOT_DETACH_DELAY"
+
+// resolveSnapshotDetachDelay returns the local snapshot detach delay to use,
+// preferring an explicit --snapshot-detach-delay flag over the
+// ATELET_SNAPSHOT_DETACH_DELAY environment variable and rejecting non-positive
+// durations.
+func resolveSnapshotDetachDelay(flagVal time.Duration, flagChanged bool, envVal string) (time.Duration, error) {
+	d := flagVal
+	if !flagChanged && envVal != "" {
+		parsed, err := time.ParseDuration(envVal)
+		if err != nil {
+			return 0, fmt.Errorf("invalid %s=%q: %w", snapshotDetachDelayEnv, envVal, err)
+		}
+		d = parsed
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("--snapshot-detach-delay %v must be > 0", d)
+	}
+	return d, nil
+}
 
 var _ imagecache.CandidateKeychain = (*credentialprovider.Keychain)(nil)
 
@@ -171,6 +195,12 @@ func main() {
 	if err := rejectStorageEnv(); err != nil {
 		serverboot.Fatal(ctx, "Invalid environment", err)
 	}
+	detachDelayFlag := pflag.Lookup("snapshot-detach-delay")
+	detachDelay, err := resolveSnapshotDetachDelay(*snapshotDetachDelay, detachDelayFlag != nil && detachDelayFlag.Changed, os.Getenv(snapshotDetachDelayEnv))
+	if err != nil {
+		serverboot.Fatal(ctx, "Invalid --snapshot-detach-delay", err)
+	}
+	*snapshotDetachDelay = detachDelay
 	if err := validateSnapshotDelayFlags(); err != nil {
 		serverboot.Fatal(ctx, "Invalid snapshot delay flags", err)
 	}
@@ -429,6 +459,10 @@ func main() {
 		asyncTrash = trashReaper
 	}
 	store := &trackerStore{}
+	diskUsageFn := snapshottracker.TmpfsDiskUsage
+	if pflag.Lookup("snapshot-pressure-high-watermark").Changed {
+		diskUsageFn = snapshottracker.DefaultDiskUsage
+	}
 	snapshots := snapshottracker.New(trackerCtx, store, clock.RealClock{},
 		snapshottracker.WithBootCheck(localSnapshotBootCheck(bootID)),
 		snapshottracker.WithUploadDelay(*snapshotUploadDelay),
@@ -441,7 +475,10 @@ func main() {
 		snapshottracker.WithReporter(&trackerReporter{workers: workerService}),
 		snapshottracker.WithReportWorkers(*snapshotReportWorkers),
 		snapshottracker.WithReportGiveUpAfter(*snapshotReportGiveUpAfter),
-		snapshottracker.WithTrashReaper(asyncTrash))
+		snapshottracker.WithTrashReaper(asyncTrash),
+		snapshottracker.WithMemoryPressureWatermarks(*snapshotPressureHighWatermark, *snapshotPressureLowWatermark),
+		snapshottracker.WithMemoryPressureInterval(*snapshotPressureInterval),
+		snapshottracker.WithDiskUsageFunc(diskUsageFn))
 	// The runtimes this node's workers advertise, read by Run and Restore.
 	// Loaded from disk before anything serves, so a runtime a worker
 	// registered before a restart resolves at once; the worker sandbox
@@ -675,6 +712,18 @@ func validateSnapshotDelayFlags() error {
 	}
 	if *snapshotReportGiveUpAfter <= 0 {
 		return fmt.Errorf("--snapshot-report-give-up-after %v must be > 0", *snapshotReportGiveUpAfter)
+	}
+	if *snapshotPressureHighWatermark < 0 || *snapshotPressureHighWatermark > 1 {
+		return fmt.Errorf("--snapshot-pressure-high-watermark %v must be between 0 and 1", *snapshotPressureHighWatermark)
+	}
+	if *snapshotPressureLowWatermark < 0 || *snapshotPressureLowWatermark > 1 {
+		return fmt.Errorf("--snapshot-pressure-low-watermark %v must be between 0 and 1", *snapshotPressureLowWatermark)
+	}
+	if *snapshotPressureHighWatermark > 0 && *snapshotPressureLowWatermark >= *snapshotPressureHighWatermark {
+		return fmt.Errorf("--snapshot-pressure-low-watermark %v must be < --snapshot-pressure-high-watermark %v", *snapshotPressureLowWatermark, *snapshotPressureHighWatermark)
+	}
+	if *snapshotPressureInterval < 0 {
+		return fmt.Errorf("--snapshot-pressure-interval %v must be >= 0", *snapshotPressureInterval)
 	}
 	return nil
 }
@@ -1932,6 +1981,16 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	dWorker = time.Since(tWorker)
 	if err != nil {
 		return nil, s.boundRetryableRestoreError(actorUID, req.GetSnapshot().GetSnapshotUuid(), workerRestoreError(ctx, err))
+	}
+
+	if !directLocal {
+		// This restore downloaded a snapshot from object storage rather than
+		// using a node-local copy, so any earlier local snapshot for this actor
+		// on this node is superseded and can be reclaimed immediately.
+		s.snapshots.ForgetLocal(actorUID)
+		if err := s.snapshots.PruneLocalCheckpoints(ctx, actorUID, s.snapshots.LocalSnapshotsToKeep(actorUID)...); err != nil {
+			slog.WarnContext(ctx, "failed to prune superseded local checkpoints after remote restore", slog.Any("actor", actorRef), slog.Any("err", err))
+		}
 	}
 
 	return &ateletpb.RestoreResponse{WorkerEpoch: workerResp.GetWorkerEpoch()}, nil

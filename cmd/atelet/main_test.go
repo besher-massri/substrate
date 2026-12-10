@@ -1754,3 +1754,31 @@ func TestWorkerCallError(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveSnapshotDetachDelay(t *testing.T) {
+	tests := []struct {
+		name        string
+		flagVal     time.Duration
+		flagChanged bool
+		envVal      string
+		want        time.Duration
+		wantErr     bool
+	}{
+		{name: "flag default with empty env", flagVal: 30 * time.Minute, want: 30 * time.Minute},
+		{name: "env overrides default when flag unchanged", flagVal: 30 * time.Minute, envVal: "48h", want: 48 * time.Hour},
+		{name: "explicit flag wins over env", flagVal: 15 * time.Minute, flagChanged: true, envVal: "48h", want: 15 * time.Minute},
+		{name: "invalid env fails", flagVal: 30 * time.Minute, envVal: "not-a-duration", wantErr: true},
+		{name: "zero env fails", flagVal: 30 * time.Minute, envVal: "0s", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveSnapshotDetachDelay(tc.flagVal, tc.flagChanged, tc.envVal)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("resolveSnapshotDetachDelay() err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Errorf("resolveSnapshotDetachDelay() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
