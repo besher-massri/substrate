@@ -64,6 +64,8 @@ func newRouterTLSConfig(caFile, credBundle, serverName string) (*tls.Config, err
 	}
 	return &tls.Config{
 		MinVersion:           tls.VersionTLS13,
+		NextProtos:           []string{"http/1.1"},
+		ClientSessionCache:   tls.NewLRUClientSessionCache(1024),
 		RootCAs:              roots,
 		ServerName:           serverName,
 		GetClientCertificate: credbundle.ClientLoader(credBundle),

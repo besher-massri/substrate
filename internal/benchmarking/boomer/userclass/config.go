@@ -28,8 +28,14 @@ import (
 type Config struct {
 	// APIStub is the shared gRPC client to ateapi (one connection, all goroutines).
 	APIStub ateapi.ControlClient
+	// APIStubs is an optional pool of gRPC clients backed by independent
+	// connections so high-concurrency VUs spread HTTP/2 streams across them.
+	APIStubs []ateapi.ControlClient
 	// HTTPClient is the shared HTTP client for atenet pings.
 	HTTPClient *http.Client
+	// HTTPClients is an optional pool of HTTP clients with independent transports
+	// so high-concurrency VUs do not contend on a single transport lock or queue.
+	HTTPClients []*http.Client
 	// RouterURL is the base URL of the atenet router (no trailing slash).
 	RouterURL string
 	// Atespace every actor this worker creates lives in. Required; caller
@@ -54,4 +60,15 @@ type Config struct {
 	SpawnConcurrency int
 	// ActorDeadline is the per-actor timeout covering CreateActor + ResumeActor + Ping (spawn benchmark).
 	ActorDeadline time.Duration
+	// WorkerIndex is the 0-based index of this boomer-worker instance when
+	// running multiple distributed workers (0 <= WorkerIndex < WorkerCount).
+	WorkerIndex int
+	// WorkerCount is the total number of distributed boomer-worker instances
+	// sharing the user pool. Zero or negative is treated as 1.
+	WorkerCount int
+	// PreseededColdActors is the number of cold actors (sb-cold-1..sb-cold-N)
+	// already registered in the atespace before the run starts. Cold actors
+	// with IDs <= PreseededColdActors skip CreateActor and go straight to
+	// ResumeActor; zero (the default) creates all cold actors lazily.
+	PreseededColdActors int
 }

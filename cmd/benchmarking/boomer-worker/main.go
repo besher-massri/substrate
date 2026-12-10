@@ -20,6 +20,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -71,10 +72,28 @@ func main() {
 		seedConcurrency         = flag.Int("seed-concurrency", 256, "Number of concurrent CreateActor gRPC streams per pod when --seed-cold-actors > 0.")
 		seedAtespace            = flag.String("seed-atespace", "benchmark", "Target atespace for --seed-cold-actors.")
 		seedTemplate            = flag.String("seed-template", "benchmark-workloads/glutton", "Target ActorTemplate (atespace/name) for --seed-cold-actors.")
+		workerIndex             = flag.Int("worker-index", 0, "0-based index of this boomer-worker instance when running multiple distributed workers (also configurable via BOOMER_WORKER_INDEX).")
+		workerCount             = flag.Int("worker-count", 1, "Total number of distributed boomer-worker instances sharing the user pool (also configurable via BOOMER_WORKER_COUNT).")
+		preseededColdActors     = flag.Int("preseeded-cold-actors", 0, "Number of pre-seeded cold actors (sb-cold-1..sb-cold-N) already registered in the atespace; cold IDs above this count are created lazily.")
 	)
 	// boomer.Run will call flag.Parse() if we haven't yet; calling here so
 	// our flag-derived values are usable before that.
 	flag.Parse()
+
+	if *workerIndex == 0 {
+		if v := strings.TrimSpace(os.Getenv("BOOMER_WORKER_INDEX")); v != "" {
+			if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
+				*workerIndex = parsed
+			}
+		}
+	}
+	if *workerCount == 1 {
+		if v := strings.TrimSpace(os.Getenv("BOOMER_WORKER_COUNT")); v != "" {
+			if parsed, err := strconv.Atoi(v); err == nil && parsed >= 1 {
+				*workerCount = parsed
+			}
+		}
+	}
 
 	class := strings.ToLower(*userClass)
 
@@ -186,12 +205,17 @@ func main() {
 		_ = tp.Shutdown(shutdownCtx)
 	}()
 
-	conn, apiStub, err := boomerutil.DialControl(*apiEndpoint)
+	conns, apiStubs, err := boomerutil.DialControlPool(*apiEndpoint, 16)
 	if err != nil {
 		slog.Error("failed to dial ateapi", slog.String("err", err.Error()))
 		os.Exit(1)
 	}
-	defer conn.Close()
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	apiStub := apiStubs[0]
 
 	routerTLS, err := boomerutil.RouterTLSConfig()
 	if err != nil {
@@ -199,20 +223,25 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Every VU talks to the one router address, so the transport must keep
-	// as many idle connections as there are VUs. The default keeps two per
-	// host; at thousands of VUs each request then opens and closes its own
-	// connection, and the pod exhausts its ephemeral ports on TIME_WAIT
-	// ("connect: cannot assign requested address"). The idle timeout must
-	// outlast a VU's gap between requests, which is the wake window plus the
-	// suspend/resume round trip.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = routerTLS
-	transport.ForceAttemptHTTP2 = false // keep one HTTP/1.1 connection per VU across Envoy threads
-	transport.MaxIdleConns = 0          // no total cap; the per-host cap governs
-	transport.MaxIdleConnsPerHost = *httpMaxIdleConnsPerHost
-	transport.IdleConnTimeout = 5 * time.Minute
-	httpClient := &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	// Shard HTTP transports so thousands of concurrent VUs do not contend on a
+	// single transport mutex or connection queue, while keeping idle pools large
+	// enough to avoid ephemeral port exhaustion on TIME_WAIT.
+	const httpPoolSize = 32
+	perShardIdle := max(*httpMaxIdleConnsPerHost/httpPoolSize, 256)
+	httpClients := make([]*http.Client, 0, httpPoolSize)
+	for range httpPoolSize {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.TLSClientConfig = routerTLS.Clone()
+		transport.ForceAttemptHTTP2 = false // keep one HTTP/1.1 connection per VU across Envoy threads
+		transport.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+		transport.MaxIdleConns = 0 // no total cap; the per-host cap governs
+		transport.MaxIdleConnsPerHost = perShardIdle
+		transport.MaxConnsPerHost = max(perShardIdle, 256)
+		transport.IdleConnTimeout = 5 * time.Minute
+		transport.ResponseHeaderTimeout = 60 * time.Second
+		httpClients = append(httpClients, &http.Client{Timeout: 90 * time.Second, Transport: transport})
+	}
+	httpClient := httpClients[0]
 
 	if *masterWebPort > 0 {
 		masterHost := flag.Lookup("master-host").Value.String()
@@ -252,15 +281,20 @@ func main() {
 	}
 
 	cfg := &userclass.Config{
-		APIStub:          apiStub,
-		HTTPClient:       httpClient,
-		RouterURL:        *routerURL,
-		Atespace:         *atespace,
-		Dyn:              dyn,
-		ActorsPerUser:    *actorsPerUser,
-		TotalActors:      *totalActors,
-		SpawnConcurrency: *spawnConcurrency,
-		ActorDeadline:    time.Duration(*actorDeadline * float64(time.Second)),
+		APIStub:             apiStub,
+		APIStubs:            apiStubs,
+		HTTPClient:          httpClient,
+		HTTPClients:         httpClients,
+		RouterURL:           *routerURL,
+		Atespace:            *atespace,
+		Dyn:                 dyn,
+		ActorsPerUser:       *actorsPerUser,
+		TotalActors:         *totalActors,
+		SpawnConcurrency:    *spawnConcurrency,
+		ActorDeadline:       time.Duration(*actorDeadline * float64(time.Second)),
+		WorkerIndex:         *workerIndex,
+		WorkerCount:         *workerCount,
+		PreseededColdActors: *preseededColdActors,
 	}
 
 	taskFn, shutdownFn := entry.Init(cfg)

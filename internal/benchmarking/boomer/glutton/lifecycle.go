@@ -99,7 +99,17 @@ type taskRuntime struct {
 	users        sync.Map // goroutineID → *gluttonUser
 	atespaceOnce sync.Once
 	atespaceErr  error
+	userSeq      atomic.Uint64
 	vuSeq        atomic.Uint64
+}
+
+// pickStub selects a ControlClient from cfg.APIStubs in round-robin order by
+// seq, falling back to cfg.APIStub when no connection pool is configured.
+func (r *taskRuntime) pickStub(seq uint64) ateapi.ControlClient {
+	if len(r.cfg.APIStubs) > 0 {
+		return r.cfg.APIStubs[seq%uint64(len(r.cfg.APIStubs))]
+	}
+	return r.cfg.APIStub
 }
 
 // iterate is the task function boomer calls in a loop on each VU goroutine.
@@ -220,6 +230,9 @@ func (r *taskRuntime) startUser(ctx context.Context) (*gluttonUser, error) {
 		n = 1
 	}
 	vuIdx := int(r.vuSeq.Add(1) - 1)
+	workerCount := max(r.cfg.WorkerCount, 1)
+	workerIndex := max(r.cfg.WorkerIndex, 0)
+	globalVuIdx := vuIdx*workerCount + workerIndex
 	hotProb := dynconfig.Get[gluttonKnobs](r.cfg.Dyn).HotActorProb
 	u := &gluttonUser{actors: make([]*gluttonActor, 0, n)}
 	bmetrics.UpdateUsers(userClass, 1)
@@ -229,13 +242,14 @@ func (r *taskRuntime) startUser(ctx context.Context) (*gluttonUser, error) {
 		uncreated := i > 0
 		firstResume := true
 		if i > 0 && hotProb != 0 {
-			coldID := vuIdx*(n-1) + i
+			coldID := globalVuIdx*(n-1) + i
 			actorName = "sb-cold-" + strconv.Itoa(coldID)
-			uncreated = coldID > 99_000_000
-			firstResume = false
+			uncreated = coldID > r.cfg.PreseededColdActors
+			firstResume = uncreated
 		}
 		a := &gluttonActor{
 			cfg:         r.cfg,
+			stub:        r.pickStub(r.userSeq.Add(1)),
 			actorName:   actorName,
 			uncreated:   uncreated,
 			firstResume: firstResume,
@@ -352,6 +366,7 @@ func (u *gluttonUser) replaceActor(ctx context.Context, broken *gluttonActor) {
 	}
 	replacement := &gluttonActor{
 		cfg:         broken.cfg,
+		stub:        broken.stub,
 		actorName:   "sb-" + uuid.NewString(),
 		firstResume: true,
 	}
@@ -373,6 +388,7 @@ func (u *gluttonUser) replaceActor(ctx context.Context, broken *gluttonActor) {
 // call in iterate() targets exactly one of these.
 type gluttonActor struct {
 	cfg          *userclass.Config
+	stub         ateapi.ControlClient
 	actorName    string
 	uncreated    bool
 	firstResume  bool
@@ -400,6 +416,28 @@ type gluttonActor struct {
 	// consecutiveFailures counts replaceIfPersistent failures since the last
 	// success. See noteFailure.
 	consecutiveFailures int
+}
+
+// globalHTTPSeq distributes HTTP requests evenly across all configured
+// HTTPClients transport shards regardless of which actor issues the request.
+var globalHTTPSeq atomic.Uint64
+
+// apiStub returns the actor's assigned gRPC client, falling back to cfg.APIStub.
+func (u *gluttonActor) apiStub() ateapi.ControlClient {
+	if u.stub != nil {
+		return u.stub
+	}
+	return u.cfg.APIStub
+}
+
+// httpClient selects an HTTP client from cfg.HTTPClients in round-robin order
+// so concurrent VUs and retries spread across independent transport shards.
+func (u *gluttonActor) httpClient() *http.Client {
+	if u.cfg != nil && len(u.cfg.HTTPClients) > 0 {
+		idx := globalHTTPSeq.Add(1) % uint64(len(u.cfg.HTTPClients))
+		return u.cfg.HTTPClients[idx]
+	}
+	return u.cfg.HTTPClient
 }
 
 // noteFailure records a failed lifecycle RPC against the actor and reports
@@ -438,7 +476,7 @@ func (u *gluttonActor) ref() *ateapi.ObjectRef {
 // other API call.
 func (u *gluttonActor) ensureAtespace(ctx context.Context) error {
 	return u.tracedCall(ctx, "CreateAtespace", func(callCtx context.Context, tr *metadata.MD) error {
-		_, err := u.cfg.APIStub.CreateAtespace(callCtx, &ateapi.CreateAtespaceRequest{
+		_, err := u.apiStub().CreateAtespace(callCtx, &ateapi.CreateAtespaceRequest{
 			Atespace: &ateapi.Atespace{
 				Metadata: &ateapi.ResourceMetadata{
 					Name: u.cfg.Atespace,
@@ -462,7 +500,7 @@ func (u *gluttonActor) create(ctx context.Context) error {
 	}
 	start := time.Now()
 	err := u.tracedCall(ctx, "CreateActor", func(callCtx context.Context, tr *metadata.MD) error {
-		_, err := u.cfg.APIStub.CreateActor(callCtx, &ateapi.CreateActorRequest{
+		_, err := u.apiStub().CreateActor(callCtx, &ateapi.CreateActorRequest{
 			Actor: &ateapi.Actor{
 				Metadata:      &ateapi.ResourceMetadata{Atespace: u.cfg.Atespace, Name: u.actorName},
 				ActorTemplate: &ateapi.ObjectRef{Atespace: templateAtespace, Name: tmpl},
@@ -506,7 +544,7 @@ func (u *gluttonActor) resume(ctx context.Context) error {
 		// reported latency spans every attempt and the span carries the
 		// last attempt's server trailer, same as any other single-shot RPC.
 		return boomerutil.RetryOnConflict(callCtx, func() error {
-			_, err := u.cfg.APIStub.ResumeActor(callCtx, &ateapi.ResumeActorRequest{
+			_, err := u.apiStub().ResumeActor(callCtx, &ateapi.ResumeActorRequest{
 				Actor: u.ref(),
 			}, grpc.Trailer(tr))
 			return err
@@ -555,7 +593,7 @@ func (u *gluttonActor) hibernate(ctx context.Context) error {
 
 func (u *gluttonActor) pause(ctx context.Context) error {
 	err := u.tracedCall(ctx, u.suspendMetricName("SuspendActorAsync"), func(callCtx context.Context, tr *metadata.MD) error {
-		_, err := u.cfg.APIStub.SuspendActor(callCtx, &ateapi.SuspendActorRequest{
+		_, err := u.apiStub().SuspendActor(callCtx, &ateapi.SuspendActorRequest{
 			Actor:   u.ref(),
 			Options: &ateapi.SuspendOptions{Mode: ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS},
 		}, grpc.Trailer(tr))
@@ -572,7 +610,7 @@ func (u *gluttonActor) pause(ctx context.Context) error {
 
 func (u *gluttonActor) suspend(ctx context.Context) error {
 	err := u.tracedCall(ctx, u.suspendMetricName("SuspendActor"), func(callCtx context.Context, tr *metadata.MD) error {
-		_, err := u.cfg.APIStub.SuspendActor(callCtx, &ateapi.SuspendActorRequest{
+		_, err := u.apiStub().SuspendActor(callCtx, &ateapi.SuspendActorRequest{
 			Actor:   u.ref(),
 			Options: &ateapi.SuspendOptions{Mode: ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS},
 		}, grpc.Trailer(tr))
@@ -589,7 +627,7 @@ func (u *gluttonActor) suspend(ctx context.Context) error {
 
 func (u *gluttonActor) delete(ctx context.Context) {
 	_ = u.tracedCall(ctx, "DeleteActor", func(callCtx context.Context, tr *metadata.MD) error {
-		_, err := u.cfg.APIStub.DeleteActor(callCtx, &ateapi.DeleteActorRequest{
+		_, err := u.apiStub().DeleteActor(callCtx, &ateapi.DeleteActorRequest{
 			Actor: u.ref(),
 		}, grpc.Trailer(tr))
 		return err
@@ -643,7 +681,7 @@ func (u *gluttonActor) ping(ctx context.Context) {
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpReq.Header))
 
 	start := time.Now()
-	resp, err := u.cfg.HTTPClient.Do(httpReq)
+	resp, err := u.httpClient().Do(httpReq)
 	clientLatency := time.Since(start)
 	if err != nil {
 		bmetrics.RecordFailure("http", "GluttonPing", userClass, clientLatency, err.Error())
@@ -836,7 +874,7 @@ func (u *gluttonActor) postProto(ctx context.Context, path string, req, resp pro
 	httpReq.Header.Set(atenet.TargetActorHeader, u.cfg.Atespace+"/"+u.actorName)
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(httpReq.Header))
 
-	httpResp, err := u.cfg.HTTPClient.Do(httpReq)
+	httpResp, err := u.httpClient().Do(httpReq)
 	if err != nil {
 		return err
 	}

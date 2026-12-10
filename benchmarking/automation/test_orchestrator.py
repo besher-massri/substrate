@@ -1517,7 +1517,7 @@ class RunMetadataTest(unittest.TestCase):
                 with self.subTest(wc=wc, extra=extra):
                     text = orchestrator.render_template(RunnerSizingTest.TMPL, subs, extra)
                     job = next(d for d in yaml.safe_load_all(text) if d and d.get("kind") == "Job")
-                    env = {e["name"]: e["value"] for e in job["spec"]["template"]["spec"]["containers"][0]["env"]}
+                    env = {e["name"]: e["value"] for e in job["spec"]["template"]["spec"]["containers"][0]["env"] if "value" in e}
                     self.assertEqual(json.loads(env["WORKLOAD_CONFIG"]), wc)
 
 

@@ -461,5 +461,92 @@ class StatusConfigMapTest(unittest.TestCase):
                         self.assertIn(str(len(stats_jsonl.encode("utf-8"))), out.getvalue())
 
 
+class BoomerShardingHelpersTest(unittest.TestCase):
+    def test_resolve_preseeded_cold_actors(self):
+        self.assertEqual(
+            runner.resolve_preseeded_cold_actors(argparse.Namespace(preseeded_cold_actors=500)),
+            500,
+        )
+        self.assertEqual(
+            runner.resolve_preseeded_cold_actors(argparse.Namespace(preseeded_cold_actors=0)),
+            0,
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                runner.resolve_preseeded_cold_actors(argparse.Namespace(preseeded_cold_actors=None)),
+                0,
+            )
+        with mock.patch.dict(
+            os.environ,
+            {"ENVELOPE_N_REG": "10000000", "ENVELOPE_N_PARTICIPATING": "1000000"},
+            clear=True,
+        ):
+            self.assertEqual(
+                runner.resolve_preseeded_cold_actors(argparse.Namespace(preseeded_cold_actors=None)),
+                9000000,
+            )
+
+    def test_filter_runner_volumes_strips_kube_api_access(self):
+        v1 = mock.Mock()
+        v1.name = "pod-identity"
+        v2 = mock.Mock()
+        v2.name = "kube-api-access-9x2ab"
+        m1 = mock.Mock()
+        m1.name = "pod-identity"
+        m2 = mock.Mock()
+        m2.name = "kube-api-access-9x2ab"
+        vols, mounts = runner._filter_runner_volumes([v1, v2], [m1, m2])
+        self.assertEqual([v.name for v in vols], ["pod-identity"])
+        self.assertEqual([m.name for m in mounts], ["pod-identity"])
+
+    def test_spawn_remote_boomer_workers_cleans_up_on_partial_failure(self):
+        from kubernetes import client as k8s_client
+
+        v1 = mock.MagicMock()
+        pod = mock.MagicMock()
+        vol_keep = k8s_client.V1Volume(name="pod-identity")
+        vol_drop = k8s_client.V1Volume(name="kube-api-access-abcde")
+        mnt_keep = k8s_client.V1VolumeMount(name="pod-identity", mount_path="/var/run/pod-identity")
+        mnt_drop = k8s_client.V1VolumeMount(
+            name="kube-api-access-abcde", mount_path="/var/run/secrets/kubernetes.io/serviceaccount"
+        )
+        pod.spec.volumes = [vol_keep, vol_drop]
+        pod.spec.service_account_name = "benchmark-runner"
+        c0 = mock.Mock()
+        c0.image = "gcr.io/test/locust:latest"
+        c0.volume_mounts = [mnt_keep, mnt_drop]
+        pod.spec.containers = [c0]
+        v1.read_namespaced_pod.return_value = pod
+
+        calls = []
+
+        def fake_create(namespace, body, _request_timeout=15):
+            calls.append((namespace, body))
+            if len(calls) == 2:
+                raise RuntimeError("quota exceeded")
+
+        v1.create_namespaced_pod.side_effect = fake_create
+        logs = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {"POD_NAMESPACE": "benchmarking", "POD_NAME": "runner-1", "POD_IP": "10.0.0.2"},
+            clear=False,
+        ), mock.patch("kubernetes.config.load_incluster_config"), \
+           mock.patch("kubernetes.client.CoreV1Api", return_value=v1), \
+           mock.patch.object(runner, "cleanup_remote_boomer_workers") as cleanup_mock, \
+           contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "quota exceeded"):
+                runner.spawn_remote_boomer_workers(3, ["--user-class", "glutton"], "t", logs)
+
+        # First pod's volumes must exclude kube-api-access-*, and cleanup must delete it.
+        first_pod_body = calls[0][1]
+        self.assertEqual([v.name for v in first_pod_body.spec.volumes], ["pod-identity"])
+        self.assertEqual(
+            [m.name for m in first_pod_body.spec.containers[0].volume_mounts],
+            ["pod-identity"],
+        )
+        cleanup_mock.assert_called_once_with("benchmarking", ["runner-1-w1"], logs)
+
+
 if __name__ == "__main__":
     unittest.main()

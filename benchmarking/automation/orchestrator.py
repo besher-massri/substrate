@@ -577,14 +577,18 @@ def render_template(path: str, subs: dict[str, Any], extra_args: Iterable[str] =
         lambda m: str(subs[m.group(1)]) if m.group(1) in subs else m.group(0),
         text,
     )
-    if not extra_args:
+    boomer_workers = os.environ.get("BOOMER_WORKERS", "").strip()
+    if not extra_args and not boomer_workers:
         return text
     docs = list(yaml.safe_load_all(text))
     for doc in docs:
         if doc and doc.get("kind") == "Job":
-            doc["spec"]["template"]["spec"]["containers"][0]["args"].extend(
-                str(a) for a in extra_args
-            )
+            container = doc["spec"]["template"]["spec"]["containers"][0]
+            if extra_args:
+                container["args"].extend(str(a) for a in extra_args)
+            if boomer_workers:
+                env_list = container.setdefault("env", [])
+                env_list.append({"name": "BOOMER_WORKERS", "value": boomer_workers})
     return yaml.safe_dump_all(docs)
 
 

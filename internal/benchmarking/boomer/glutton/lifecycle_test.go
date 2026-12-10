@@ -445,3 +445,71 @@ func TestGluttonIterate_MultiActorPerUserPacesCreation(t *testing.T) {
 		t.Fatalf("after warm iteration 4: ResumeActor count = %d, want 4; calls = %v", got, calls)
 	}
 }
+
+func TestGluttonStartUser_MultiWorkerDisjointColdActorsAndPreseededThreshold(t *testing.T) {
+	srv := &fake.Server{}
+	makeRuntime := func(workerIdx, workerCount, preseeded int) *taskRuntime {
+		cfg := newTestConfig(t, srv, &userclass.Config{
+			APIStub:             &fakeControlClient{},
+			Atespace:            "bench-test",
+			ActorsPerUser:       4, // 1 hot + 3 cold per VU
+			WorkerIndex:         workerIdx,
+			WorkerCount:         workerCount,
+			PreseededColdActors: preseeded,
+			Dyn: dynconfig.Static(gluttonKnobs{
+				HotActorProb: 0.8,
+			}),
+		})
+		return &taskRuntime{cfg: cfg}
+	}
+
+	// Single worker (WorkerCount=1) assigns contiguous sb-cold-1..sb-cold-6 across 2 VUs.
+	singleRT := makeRuntime(0, 1, 0)
+	u0, err := singleRT.startUser(context.Background())
+	if err != nil {
+		t.Fatalf("single worker VU 0: %v", err)
+	}
+	u1, err := singleRT.startUser(context.Background())
+	if err != nil {
+		t.Fatalf("single worker VU 1: %v", err)
+	}
+	wantSingle := []string{"sb-cold-1", "sb-cold-2", "sb-cold-3", "sb-cold-4", "sb-cold-5", "sb-cold-6"}
+	var gotSingle []string
+	for _, a := range append(u0.actors[1:], u1.actors[1:]...) {
+		gotSingle = append(gotSingle, a.actorName)
+		if !a.uncreated {
+			t.Errorf("PreseededColdActors=0: %s has uncreated=false, want true", a.actorName)
+		}
+	}
+	if !slices.Equal(gotSingle, wantSingle) {
+		t.Errorf("single worker cold actors = %v, want %v", gotSingle, wantSingle)
+	}
+
+	// Three distributed workers must produce completely disjoint sb-cold-* slices,
+	// and PreseededColdActors=5 must mark coldID <= 5 as pre-created (uncreated=false)
+	// and coldID > 5 as lazily created (uncreated=true).
+	seen := make(map[string]int)
+	for w := range 3 {
+		rt := makeRuntime(w, 3, 5)
+		for range 2 {
+			u, err := rt.startUser(context.Background())
+			if err != nil {
+				t.Fatalf("worker %d startUser: %v", w, err)
+			}
+			for _, a := range u.actors[1:] {
+				if prev, dup := seen[a.actorName]; dup {
+					t.Fatalf("cold actor %s collided across workers %d and %d", a.actorName, prev, w)
+				}
+				seen[a.actorName] = w
+				wantUncreated := a.actorName != "sb-cold-1" && a.actorName != "sb-cold-2" &&
+					a.actorName != "sb-cold-3" && a.actorName != "sb-cold-4" && a.actorName != "sb-cold-5"
+				if a.uncreated != wantUncreated {
+					t.Errorf("%s uncreated = %v, want %v (PreseededColdActors=5)", a.actorName, a.uncreated, wantUncreated)
+				}
+			}
+		}
+	}
+	if len(seen) != 18 {
+		t.Errorf("distinct cold actors across 3 workers x 2 VUs x 3 cold = %d, want 18", len(seen))
+	}
+}
