@@ -770,6 +770,7 @@ func TestDifferentialSnapshotCheckpointAndRestoreRoundTrip(t *testing.T) {
 		{name: "compact_extent_preserved_dir", preserveRestoreDir: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envMicroVMDiffSnapshot, "true")
 			ctx := context.Background()
 			tmpRoot := t.TempDir()
 			origActorsDir := nodepath.ActorsDir
@@ -960,6 +961,7 @@ func TestDeltaRestoreChecksGoldenBaseSum(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envMicroVMDiffSnapshot, "true")
 			ctx := context.Background()
 			tmpRoot := t.TempDir()
 			origActorsDir := nodepath.ActorsDir
@@ -1018,6 +1020,148 @@ func TestDeltaRestoreChecksGoldenBaseSum(t *testing.T) {
 			}
 			if sum, err := os.ReadFile(goldenBaseSumPath(baseID)); err != nil || strings.TrimSpace(string(sum)) != fmt.Sprintf("%x", sha256.Sum256(base)) {
 				t.Fatalf("golden base checksum file = %q (err=%v), want sha256 of the cached base", sum, err)
+			}
+		})
+	}
+}
+
+// Standalone actors (actorUID == baseID) must never populate the golden-base
+// cache on restore or deflate against themselves on checkpoint, so their
+// snapshots stay self-contained across nodes and never trigger tmpfs prewarming.
+func TestStandaloneActorNeverCachesOrDeflatesAgainstItself(t *testing.T) {
+	t.Setenv(envMicroVMDiffSnapshot, "true")
+	ctx := context.Background()
+	tmpRoot := t.TempDir()
+	origActorsDir := nodepath.ActorsDir
+	nodepath.ActorsDir = filepath.Join(tmpRoot, "actors")
+	t.Cleanup(func() { nodepath.ActorsDir = origActorsDir })
+
+	s := &AteWorkerService{}
+	const actorUID = "standalone-actor-1"
+	actorDirs := &ateworkerpb.ActorDirs{RootDir: filepath.Join(nodepath.ActorsDir, actorUID)}
+
+	restoreDir := filepath.Join(tmpRoot, "restore")
+	if err := os.MkdirAll(restoreDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mem := bytes.Repeat([]byte{0x42}, 16*1024)
+	if err := os.WriteFile(filepath.Join(restoreDir, "memory-ranges"), mem, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.reconstructDeltaIfNeeded(ctx, actorUID, actorUID, restoreDir, actorDirs, false); err != nil {
+		t.Fatalf("standalone reconstructDeltaIfNeeded: %v", err)
+	}
+	if _, err := os.Stat(goldenBaseMemoryRangesPath(actorUID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("standalone restore unexpectedly populated golden-base-cache (stat err=%v)", err)
+	}
+
+	// Even if a cache entry existed under actorUID, checkpoint must never self-deflate.
+	if err := ensureGoldenBaseCached(ctx, actorUID, filepath.Join(restoreDir, "memory-ranges")); err != nil {
+		t.Fatalf("ensureGoldenBaseCached: %v", err)
+	}
+	checkpointDir := filepath.Join(tmpRoot, "checkpoint")
+	if err := os.MkdirAll(checkpointDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkpointDir, "memory-ranges"), mem, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.maybeDeflateCheckpointAgainstGoldenBase(ctx, actorUID, actorUID, checkpointDir); err != nil {
+		t.Fatalf("maybeDeflateCheckpointAgainstGoldenBase: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(checkpointDir, "memory-ranges")); err != nil {
+		t.Fatalf("standalone checkpoint deleted memory-ranges: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(checkpointDir, memoryRangesDiffMetaFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("standalone checkpoint unexpectedly wrote diff metadata (stat err=%v)", err)
+	}
+}
+
+// Restoring a deflated warm snapshot on a node that has not cached its golden
+// base must return codes.Unavailable so the control plane can retry elsewhere.
+func TestReconstructDeltaMissingGoldenBaseReturnsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	tmpRoot := t.TempDir()
+	origActorsDir := nodepath.ActorsDir
+	nodepath.ActorsDir = filepath.Join(tmpRoot, "actors")
+	t.Cleanup(func() { nodepath.ActorsDir = origActorsDir })
+
+	restoreDir := filepath.Join(tmpRoot, "delta-restore")
+	if err := os.MkdirAll(restoreDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeGoldenDeltaMarker(restoreDir); err != nil {
+		t.Fatal(err)
+	}
+	actorDirs := &ateworkerpb.ActorDirs{RootDir: filepath.Join(nodepath.ActorsDir, "warm-actor-missing")}
+	s := &AteWorkerService{}
+
+	_, _, err := s.reconstructDeltaIfNeeded(ctx, "warm-actor-missing", "missing-golden-base", restoreDir, actorDirs, false)
+	if err == nil {
+		t.Fatal("reconstructDeltaIfNeeded() = nil, want Unavailable")
+	}
+	if got := apierror.Code(err); got != codes.Unavailable {
+		t.Errorf("reconstructDeltaIfNeeded code = %v, want Unavailable (err=%v)", got, err)
+	}
+
+	prevRoot := goldenTmpfsRoot
+	goldenTmpfsRoot = t.TempDir()
+	t.Cleanup(func() { goldenTmpfsRoot = prevRoot })
+	_, _, _, err = s.reconstructDeltaWithSlot(ctx, "warm-actor-missing", "missing-golden-base", restoreDir, actorDirs, false)
+	if err == nil {
+		t.Fatal("reconstructDeltaWithSlot() = nil, want Unavailable")
+	}
+	if got := apierror.Code(err); got != codes.Unavailable {
+		t.Errorf("reconstructDeltaWithSlot code = %v, want Unavailable (err=%v)", got, err)
+	}
+}
+
+// Differential checkpoint writes must stay off by default so warm checkpoints
+// remain self-contained across nodes and N+1 -> N rollbacks unless
+// ATEWORKER_MICROVM_DIFF_SNAPSHOT is explicitly enabled.
+func TestDifferentialSnapshotWritesDisabledByDefault(t *testing.T) {
+	for _, val := range []string{"", "false", "0"} {
+		t.Run("env="+val, func(t *testing.T) {
+			t.Setenv(envMicroVMDiffSnapshot, val)
+			ctx := context.Background()
+			tmpRoot := t.TempDir()
+			origActorsDir := nodepath.ActorsDir
+			nodepath.ActorsDir = filepath.Join(tmpRoot, "actors")
+			t.Cleanup(func() { nodepath.ActorsDir = origActorsDir })
+
+			const (
+				baseID   = "golden-base-default-off"
+				actorUID = "warm-actor-default-off"
+			)
+			base := bytes.Repeat([]byte{0x11}, 16*1024)
+			coldPath := filepath.Join(tmpRoot, "cold-mem")
+			if err := os.WriteFile(coldPath, base, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := ensureGoldenBaseCached(ctx, baseID, coldPath); err != nil {
+				t.Fatal(err)
+			}
+
+			checkpointDir := filepath.Join(tmpRoot, "checkpoint")
+			if err := os.MkdirAll(checkpointDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			mem := append([]byte(nil), base...)
+			mem[0] = 0x22
+			memPath := filepath.Join(checkpointDir, "memory-ranges")
+			if err := os.WriteFile(memPath, mem, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			s := &AteWorkerService{}
+			if err := s.maybeDeflateCheckpointAgainstGoldenBase(ctx, baseID, actorUID, checkpointDir); err != nil {
+				t.Fatalf("maybeDeflateCheckpointAgainstGoldenBase: %v", err)
+			}
+			if got, err := os.ReadFile(memPath); err != nil || !bytes.Equal(got, mem) {
+				t.Fatalf("memory-ranges altered when diff snapshots disabled (err=%v)", err)
+			}
+			if _, err := os.Stat(filepath.Join(checkpointDir, memoryRangesDiffMetaFile)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected diff metadata when diff snapshots disabled (stat err=%v)", err)
 			}
 		})
 	}

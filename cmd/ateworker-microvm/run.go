@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -119,6 +120,10 @@ type runningActor struct {
 	// where the VMM stayed alive and its api-socket did not answer. Guarded by
 	// AteWorkerService.locks for this actor.
 	checkpointWaitReadyFailures int
+
+	memSlot                string
+	memSlotDev, memSlotIno uint64
+	origMemory             json.RawMessage
 }
 
 // baseIDFile is a tiny snapshot file (under the checkpoint/restore dir) holding

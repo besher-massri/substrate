@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"go.ate.dev/substrate/internal/apierror"
@@ -365,6 +366,16 @@ func (s *AteWorkerService) snapshotVMState(ctx context.Context, client *ch.Clien
 	}
 	dSnapshot := time.Since(tSnapshot)
 
+	slot := ""
+	if ra != nil && ra.memSlot != "" {
+		if err := checkSlotSnapshot(checkpointDir, ra); err != nil {
+			s.writeBackSnapshot(ctx, actorUID, checkpointDir, borrowed)
+			release()
+			return 0, nil, err
+		}
+		slot = ra.memSlot
+	}
+
 	// Diff-snapshot completion for an OnDemand-restored actor: CH's snapshot here is
 	// sparse — only the pages faulted in since the OnDemand restore — so on its own
 	// it's INCOMPLETE (the un-faulted pages were being demand-paged from the restore
@@ -388,15 +399,28 @@ func (s *AteWorkerService) snapshotVMState(ctx context.Context, client *ch.Clien
 			slog.String("id", actorUID), slog.Duration("merge", time.Since(tMerge)))
 	}
 
-	if ra == nil || ra.restoreSourceDir == "" {
-		if err := ensureGoldenBaseCached(ctx, baseID, filepath.Join(checkpointDir, "memory-ranges")); err != nil {
-			slog.WarnContext(ctx, "Failed to cache golden base memory-ranges on checkpoint",
-				slog.String("id", actorUID), slog.String("base_id", baseID), slog.Any("err", err))
+	checkpointMem := filepath.Join(checkpointDir, "memory-ranges")
+	if slot != "" {
+		if err := s.snapshotSlotMemory(ctx, ra, baseID, actorUID, checkpointDir, checkpointMem); err != nil {
+			s.writeBackSnapshot(ctx, actorUID, checkpointDir, borrowed)
+			release()
+			return 0, nil, err
 		}
-	} else if err := s.maybeDeflateCheckpointAgainstGoldenBase(ctx, baseID, actorUID, checkpointDir); err != nil {
+		if err := ch.CanonicalizeFileBackedSnapshot(checkpointDir, ra.origMemory); err != nil {
+			s.writeBackSnapshot(ctx, actorUID, checkpointDir, borrowed)
+			release()
+			return 0, nil, fmt.Errorf("while putting snapshot back into standard format: %w", err)
+		}
 		s.writeBackSnapshot(ctx, actorUID, checkpointDir, borrowed)
-		release()
-		return 0, nil, err
+		return dSnapshot, release, nil
+	}
+
+	if ra != nil && ra.restoreSourceDir != "" {
+		if err := s.maybeDeflateCheckpointAgainstGoldenBase(ctx, baseID, actorUID, checkpointDir); err != nil {
+			s.writeBackSnapshot(ctx, actorUID, checkpointDir, borrowed)
+			release()
+			return 0, nil, err
+		}
 	}
 
 	// Clean pages can be reclaimed, and dropped once a restore has read them.
@@ -506,16 +530,67 @@ func (s *AteWorkerService) writeBackSnapshot(ctx context.Context, actorUID, chec
 	}
 }
 
+// envMicroVMDiffSnapshot enables opt-in ADIF v2 differential memory checkpoint
+// writes against the node-local golden base cache. Default is off so warm
+// checkpoints stay self-contained across nodes and across N+1 -> N rollbacks;
+// differential restores remain unconditionally enabled.
+const envMicroVMDiffSnapshot = "ATEWORKER_MICROVM_DIFF_SNAPSHOT"
+
+// differentialSnapshotsEnabled reports whether opt-in differential memory
+// checkpoint writes are enabled via ATEWORKER_MICROVM_DIFF_SNAPSHOT.
+func differentialSnapshotsEnabled() bool {
+	v, ok := os.LookupEnv(envMicroVMDiffSnapshot)
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// snapshotSlotMemory writes a running actor's file-backed guest RAM slot into checkpointDir: an ADIF
+// delta against the cached golden base when opt-in differential writes are enabled and a base is
+// cached, otherwise a full memory-ranges.
+func (s *AteWorkerService) snapshotSlotMemory(ctx context.Context, ra *runningActor, baseID, actorUID, checkpointDir, checkpointMem string) error {
+	if differentialSnapshotsEnabled() && actorUID != baseID && validBaseID(baseID) {
+		basePath := goldenBaseMemoryRangesPathForDir(checkpointDir, baseID)
+		baseSum, sumErr := goldenBaseSum(ctx, baseID)
+		if _, err := os.Stat(basePath); err == nil && sumErr == nil {
+			readBase := goldenBaseReadPath(basePath)
+			tDeflate := time.Now()
+			metaPath, dataPath := filepath.Join(checkpointDir, memoryRangesDiffMetaFile), filepath.Join(checkpointDir, memoryRangesDiffDataFile)
+			kept, err := ch.CreateDeltaAgainstBase(ctx, readBase, baseSum, ra.memSlot, metaPath, dataPath)
+			if err != nil {
+				return fmt.Errorf("while deflating slot against golden base: %w", err)
+			}
+			slog.InfoContext(ctx, "Deflated warm snapshot against golden base from slot",
+				slog.String("id", actorUID), slog.String("base_id", baseID), slog.Int64("kept_bytes", kept),
+				slog.String("checkpoint_mode", "delta_from_slot"), slog.Duration("checkpoint_delta_from_slot", time.Since(tDeflate)))
+			return writeGoldenDeltaMarker(checkpointDir)
+		}
+	}
+	if err := copySlotMemory(ctx, actorUID, ra, checkpointMem); err != nil {
+		return err
+	}
+	return nil
+}
+
 // maybeDeflateCheckpointAgainstGoldenBase writes a warm checkpoint's modified pages
-// against the cached golden base as compact ADIF v2 extent files.
+// against the cached golden base as compact ADIF v2 extent files when opt-in
+// differential writes are enabled. Standalone actors (actorUID == baseID) never
+// deflate against themselves so their checkpoints remain self-contained across nodes.
 func (s *AteWorkerService) maybeDeflateCheckpointAgainstGoldenBase(ctx context.Context, baseID, actorUID, checkpointDir string) error {
-	if !validBaseID(baseID) {
+	if !differentialSnapshotsEnabled() || actorUID == baseID || !validBaseID(baseID) {
 		return nil
 	}
-	goldenBaseMemPath, checkpointMemPath := goldenBaseMemoryRangesPath(baseID), filepath.Join(checkpointDir, "memory-ranges")
+	goldenBaseMemPath, checkpointMemPath := goldenBaseMemoryRangesPathForDir(checkpointDir, baseID), filepath.Join(checkpointDir, "memory-ranges")
 	if _, err := os.Stat(goldenBaseMemPath); err != nil {
 		return nil
 	}
+	readBase := goldenBaseReadPath(goldenBaseMemPath)
 	if _, err := os.Stat(checkpointMemPath); err != nil {
 		return nil
 	}
@@ -527,7 +602,7 @@ func (s *AteWorkerService) maybeDeflateCheckpointAgainstGoldenBase(ctx context.C
 		return nil
 	}
 	metaPath, dataPath := filepath.Join(checkpointDir, memoryRangesDiffMetaFile), filepath.Join(checkpointDir, memoryRangesDiffDataFile)
-	kept, err := ch.CreateDeltaAgainstBase(ctx, goldenBaseMemPath, baseSum, checkpointMemPath, metaPath, dataPath)
+	kept, err := ch.CreateDeltaAgainstBase(ctx, readBase, baseSum, checkpointMemPath, metaPath, dataPath)
 	if err != nil {
 		slog.WarnContext(ctx, "CreateDeltaAgainstBase skipped, keeping full snapshot", slog.String("id", actorUID), slog.Any("err", err))
 		return nil
@@ -615,6 +690,9 @@ func (s *AteWorkerService) teardownActor(ctx context.Context, id string, actorDi
 	// the upper-dir removal below (removing a live overlay's upperdir would
 	// corrupt the mount rather than delete the files).
 	s.cleanupSandboxState(ctx, id)
+	if ra != nil {
+		s.discardMemSlot(ctx, id, ra)
+	}
 
 	// Remove the rootfs upper dir: ateworker owns it — atelet's actor-dir reset
 	// doesn't know it — and its absence is what marks a worker as holding no
