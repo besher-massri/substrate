@@ -32,6 +32,7 @@ Commands run from the substrate repo root, like the rest of the orchestrator.
 
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from string import Template
 from typing import Any
@@ -43,6 +44,15 @@ NAMESPACE = "benchmark-workloads"
 POOL_NAME = "benchmark-worker"
 SANDBOX_CLASSES = ("gvisor", "microvm")
 DEFAULT_WAIT_TIMEOUT_SECS = 300
+LARGE_CLUSTER_WAIT_TIMEOUT_SECS = 900
+_LARGE_CLUSTER_SIZES = frozenset({"size10", "size100"})
+
+
+def default_wait_timeout_secs() -> int:
+    """Return the default worker wait timeout, extended for size10/size100 clusters."""
+    if os.environ.get("ATE_INSTALL_CLUSTER_SIZE", "") in _LARGE_CLUSTER_SIZES:
+        return LARGE_CLUSTER_WAIT_TIMEOUT_SECS
+    return DEFAULT_WAIT_TIMEOUT_SECS
 
 
 class FakeDataPlaneRequiredError(RuntimeError):
@@ -98,7 +108,7 @@ def config(test: dict[str, Any]) -> Config:
         json.dumps(node_affinity, allow_nan=False)
     except (TypeError, ValueError) as e:
         raise ValueError(f"test {name!r}: workerNodeAffinity must be JSON: {e}") from None
-    timeout = test.get("workerWaitTimeout", DEFAULT_WAIT_TIMEOUT_SECS)
+    timeout = test.get("workerWaitTimeout", default_wait_timeout_secs())
     # A positive whole number of seconds; YAML may load it as an int or a string.
     if isinstance(timeout, bool) or not str(timeout).isdecimal() or int(timeout) <= 0:
         raise ValueError(

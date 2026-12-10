@@ -14,6 +14,7 @@
 
 """Resource-sizing and config helpers shared by workload modules."""
 
+import os
 import re
 from typing import Any
 
@@ -26,6 +27,15 @@ _MEMORY_SHIFTS = {
 }
 
 DEFAULT_TIMEOUT_SECS = 300
+LARGE_CLUSTER_TIMEOUT_SECS = 900
+_LARGE_CLUSTER_SIZES = frozenset({"size10", "size100"})
+
+
+def default_timeout_secs() -> int:
+    """Return the default wait timeout in seconds, extending on size10/size100."""
+    if os.environ.get("ATE_INSTALL_CLUSTER_SIZE", "") in _LARGE_CLUSTER_SIZES:
+        return LARGE_CLUSTER_TIMEOUT_SECS
+    return DEFAULT_TIMEOUT_SECS
 
 
 def cpu_millicores(quantity: Any) -> int:
@@ -55,10 +65,10 @@ def memory_bytes(quantity: Any) -> int:
     return val
 
 
-def wait_timeout(value: Any, default: int = DEFAULT_TIMEOUT_SECS) -> int:
+def wait_timeout(value: Any, default: int | None = None) -> int:
     """Validate a golden-snapshot wait timeout in positive whole seconds."""
     if value is None:
-        return default
+        return default_timeout_secs() if default is None else default
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"workerWaitTimeout must be a positive whole number, got {value!r}")
     return value

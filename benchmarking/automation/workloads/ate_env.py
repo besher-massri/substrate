@@ -31,7 +31,7 @@ from string import Template
 from typing import Any
 
 import actortemplates
-from workloads.util import DEFAULT_TIMEOUT_SECS, cpu_millicores, memory_bytes, wait_timeout
+from workloads.util import cpu_millicores, memory_bytes, wait_timeout
 
 MANIFEST_PATH = Path("benchmarking/workloads/manifests/ate-env-template.yaml.tmpl")
 TEMPLATE_NAME = "ate-env"
@@ -52,7 +52,7 @@ def _parse(config: dict[str, Any]) -> tuple[int, int, int]:
     try:
         cpu = cpu_millicores(config.get("actorCPU", DEFAULT_ACTOR_CPU))
         memory = memory_bytes(config.get("actorMemory", DEFAULT_ACTOR_MEMORY))
-        timeout = wait_timeout(config.get("workerWaitTimeout"), DEFAULT_TIMEOUT_SECS)
+        timeout = wait_timeout(config.get("workerWaitTimeout"))
     except ValueError as e:
         raise ValueError(f"ate_env: {e}") from None
     return cpu, memory, timeout

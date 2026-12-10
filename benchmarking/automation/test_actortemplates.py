@@ -169,7 +169,8 @@ class KubectlAteTest(unittest.TestCase):
             self.cmds,
             [[
                 "kubectl", "get", "configmap", "ate-otel-config",
-                "--namespace=ate-system", "-o", "jsonpath={.data.OTEL_EXPORTER_OTLP_ENDPOINT}",
+                "--namespace=ate-system", "--request-timeout=60s",
+                "-o", "jsonpath={.data.OTEL_EXPORTER_OTLP_ENDPOINT}",
             ]],
         )
 

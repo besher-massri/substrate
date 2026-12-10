@@ -121,10 +121,14 @@ data:
             namespaces:
               names:
                 - benchmarking
+                - ate-system
         relabel_configs:
           - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
             action: keep
             regex: "true"
+          - source_labels: [__meta_kubernetes_namespace]
+            action: replace
+            target_label: namespace
           - source_labels: [__meta_kubernetes_pod_name]
             action: replace
             target_label: pod
@@ -133,6 +137,51 @@ data:
             target_label: __metrics_path__
             regex: (.+)
           - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+        metric_relabel_configs:
+          # telemetry-meter:8889 re-exports raw OTLP metrics from ate-system
+          # alongside its substrate_* volume counters, while ate-system pods
+          # are already scraped directly above. Keep only substrate_* series
+          # from telemetry-meter so Prometheus does not double-count any
+          # ate-system metric family.
+          - source_labels: [namespace, pod, __name__]
+            regex: benchmarking;telemetry-meter-.*;substrate_.*
+            target_label: __tmp_keep_meter
+            replacement: "true"
+          - source_labels: [namespace, pod, __tmp_keep_meter]
+            action: drop
+            regex: benchmarking;telemetry-meter-.*;$
+
+      # Control-plane controllers in ate-system (such as ate-controller)
+      # expose controller-runtime metrics on a named "metrics" containerPort
+      # (port 8080) without prometheus.io annotations. Match both the port
+      # name and port 8080 so pods that name port 9090 "metrics" (such as
+      # atenet-router, already scraped by kubernetes-pods) are not scraped twice.
+      - job_name: 'kubernetes-pods-8080'
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - ate-system
+        relabel_configs:
+          - source_labels:
+              - __meta_kubernetes_pod_container_port_name
+              - __meta_kubernetes_pod_container_port_number
+            action: keep
+            regex: metrics;8080
+          - source_labels: [__meta_kubernetes_namespace]
+            action: replace
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            action: replace
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            action: replace
+            target_label: app
+          - source_labels: [__address__, __meta_kubernetes_pod_container_port_number]
             action: replace
             regex: ([^:]+)(?::\d+)?;(\d+)
             replacement: $1:$2
@@ -198,12 +247,29 @@ data:
             action: replace
             target_label: pod
 
+      # Scrape kube-apiserver /metrics for control-plane CPU, memory, request
+      # rate, and APF seat telemetry.
+      - job_name: 'kubernetes-apiservers'
+        scheme: https
+        tls_config:
+          ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          insecure_skip_verify: true
+        bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+        static_configs:
+          - targets: ['kubernetes.default.svc:443']
+        metric_relabel_configs:
+          - source_labels: [__name__]
+            action: keep
+            regex: (process_(cpu_seconds_total|resident_memory_bytes|start_time_seconds)|go_memstats_(alloc_bytes|heap_inuse_bytes)|apiserver_(request_total|request_duration_seconds_bucket|flowcontrol_(rejected_requests_total|current_inqueue_requests|current_executing_seats|nominal_limit_seats)|storage_(objects|size_bytes)))
+
       # The container memory directly from the cAdvisor endpoint of the
       # kubelet. `kubectl top` reads metrics-server, which reports an average
       # across its own window and hides short peaks.
       # container_memory_working_set_bytes is the value that the OOM killer
       # uses.
       - job_name: 'kubernetes-cadvisor'
+        scrape_interval: 60s
+        scrape_timeout: 45s
         scheme: https
         tls_config:
           ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
@@ -232,18 +298,31 @@ data:
           # cAdvisor sends a very large number of metrics. Keep only the
           # metrics that the benchmarks read: kernel pressure stall (PSI),
           # container network bandwidth, disk I/O, memory RSS/working-set,
-          # CPU utilization, CFS throttling, and OOM kill events.
+          # CPU utilization, CFS throttling, OOM kill events, and node machine capacity.
           - source_labels: [__name__]
             action: keep
-            regex: container_((.*pressure.*)|network_(receive|transmit)_bytes_total|fs_(reads|writes)_bytes_total|memory_rss|memory_working_set_bytes|cpu_usage_seconds_total|cpu_cfs_.*|spec_memory_limit_bytes|oom_events_total)
+            regex: (container_((.*pressure.*)|network_(receive|transmit)_bytes_total|fs_(reads|writes)_bytes_total|memory_rss|memory_working_set_bytes|cpu_usage_seconds_total|cpu_cfs_.*|spec_memory_limit_bytes|oom_events_total)|machine_(cpu_cores|memory_bytes))
+          # Mark each worker pod's own delegated leaf (.../cri-containerd-*.scope/worker)
+          # so worker CPU PSI and CFS metrics stay available while per-actor sibling
+          # sub-cgroups are dropped. Prometheus strips __* labels after relabeling.
+          - source_labels: [id]
+            regex: .+/cri-containerd-[^/]+\.scope/worker$
+            target_label: __tmp_worker_leaf
+            replacement: "true"
+          # Drop per-actor sandbox sub-cgroups while keeping node, pod, worker
+          # container, worker leaf, and per-actor container_oom_events_total.
+          - source_labels: [__name__, id, __tmp_worker_leaf]
+            action: drop
+            regex: container_((.*pressure.*)|network_(receive|transmit)_bytes_total|fs_(reads|writes)_bytes_total|memory_rss|memory_working_set_bytes|cpu_usage_seconds_total|cpu_cfs_.*|spec_memory_limit_bytes);.*/(sb-[^/]+|cri-containerd-[^/]+\.scope/.+|ate-actors/.+);$
           # Drop the series that have an empty container label only for cumulative
           # memory working set and CPU usage. cAdvisor gives a rollup for the whole
           # pod cgroup next to the series for each container; keeping both counts
           # the memory/CPU of each pod two times. Dropping empty container on other
-          # metrics (such as network or PSI) would drop valid pod/node stats.
-          - source_labels: [__name__, container]
+          # metrics (such as network or PSI) would drop valid pod/node stats, and
+          # the worker leaf keeps its own CPU PSI/CFS metrics.
+          - source_labels: [__name__, container, __tmp_worker_leaf]
             action: drop
-            regex: container_(memory_working_set_bytes|cpu_usage_seconds_total);$
+            regex: container_(memory_working_set_bytes|memory_rss|spec_memory_limit_bytes|cpu_usage_seconds_total|cpu_cfs_.*);;$
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -275,6 +354,15 @@ spec:
         args:
           - "--config.file=/etc/prometheus/prometheus.yml"
           - "--storage.tsdb.path=/prometheus/"
+          - "--storage.tsdb.retention.time=24h"
+          - "--web.enable-admin-api"
+        resources:
+          requests:
+            cpu: "2"
+            memory: "8Gi"
+          limits:
+            cpu: "4"
+            memory: "16Gi"
         ports:
         - containerPort: 9090
         volumeMounts:

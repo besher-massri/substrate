@@ -183,6 +183,12 @@ spec:
         prometheus.io/scrape: "true"
         prometheus.io/port: "8889"
     spec:
+      # Allows scheduling on the ate.dev/benchmarking load-generator pool.
+      tolerations:
+      - key: ate.dev/benchmarking
+        operator: Equal
+        value: "true"
+        effect: NoSchedule
       containers:
       - name: collector
         image: otel/opentelemetry-collector-contrib:0.152.0

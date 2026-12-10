@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 import actortemplates
-from workloads.util import DEFAULT_TIMEOUT_SECS, wait_timeout
+from workloads.util import wait_timeout
 
 SWEPERF_DIR = Path("benchmarking/workloads/manifests/sweperf")
 
@@ -44,7 +44,7 @@ def tasks(config: dict[str, Any]) -> list[dict[str, Any]]:
     if unknown:
         raise ValueError(f"sweperf: unknown config {sorted(unknown)}")
     try:
-        wait_timeout(config.get("workerWaitTimeout"), DEFAULT_TIMEOUT_SECS)
+        wait_timeout(config.get("workerWaitTimeout"))
     except ValueError as e:
         raise ValueError(f"sweperf: {e}") from None
     selectors = config.get("tasks")
@@ -69,7 +69,7 @@ def install(config: dict[str, Any]) -> dict[str, Any]:
     selected = tasks(config)
     actortemplates.apply(
         [_manifest(t).read_text() for t in selected],
-        wait_timeout(config.get("workerWaitTimeout"), DEFAULT_TIMEOUT_SECS),
+        wait_timeout(config.get("workerWaitTimeout")),
     )
     return {
         "sweperf_tasks": [

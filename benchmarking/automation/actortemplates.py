@@ -48,30 +48,42 @@ DELETE_CONCURRENCY = 4
 MAX_CONSECUTIVE_DELETE_FAILURES = 3
 
 
+OTLP_LOOKUP_ATTEMPTS = 5
+OTLP_LOOKUP_RETRY_SECS = 5
+TEMPLATE_CREATE_ATTEMPTS = 3
+TEMPLATE_CREATE_RETRY_SECS = 15
+
+
 def otlp_endpoint() -> str:
     """Read OTEL_EXPORTER_OTLP_ENDPOINT from the ate-otel-config ConfigMap
     in ate-system, the same collector endpoint the control plane uses."""
-    got = subprocess.run(
-        [
-            "kubectl",
-            "get",
-            "configmap",
-            "ate-otel-config",
-            "--namespace=ate-system",
-            "-o",
-            "jsonpath={.data.OTEL_EXPORTER_OTLP_ENDPOINT}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    endpoint = got.stdout.strip()
-    if got.returncode or not endpoint:
-        detail = f": {got.stderr.strip()}" if got.stderr.strip() else ""
-        raise RuntimeError(
-            "cannot read OTEL_EXPORTER_OTLP_ENDPOINT from the ate-otel-config "
-            f"ConfigMap in ate-system{detail}"
+    last_stderr = ""
+    for attempt in range(1, OTLP_LOOKUP_ATTEMPTS + 1):
+        got = subprocess.run(
+            [
+                "kubectl",
+                "get",
+                "configmap",
+                "ate-otel-config",
+                "--namespace=ate-system",
+                "--request-timeout=60s",
+                "-o",
+                "jsonpath={.data.OTEL_EXPORTER_OTLP_ENDPOINT}",
+            ],
+            capture_output=True,
+            text=True,
         )
-    return endpoint
+        endpoint = got.stdout.strip()
+        if got.returncode == 0 and endpoint:
+            return endpoint
+        last_stderr = got.stderr.strip()
+        if attempt < OTLP_LOOKUP_ATTEMPTS:
+            time.sleep(OTLP_LOOKUP_RETRY_SECS)
+    detail = f": {last_stderr}" if last_stderr else ""
+    raise RuntimeError(
+        "cannot read OTEL_EXPORTER_OTLP_ENDPOINT from the ate-otel-config "
+        f"ConfigMap in ate-system{detail}"
+    )
 
 
 def apply(manifests: list[str], timeout_secs: int = 300, *, preview: bool = False) -> None:
@@ -96,8 +108,20 @@ def apply(manifests: list[str], timeout_secs: int = 300, *, preview: bool = Fals
         _delete_actors(kubectl_ate, template_names)
     create_args = (["--preview"] if preview else []) + ["create", "actor-template", "-f", "-"]
     for name, manifest in zip(template_names, resolved):
-        _run_unless(kubectl_ate, ["delete", "actor-template", name, "-a", ATESPACE], "NotFound")
-        run([kubectl_ate, *create_args], input=manifest, text=True)
+        for attempt in range(1, TEMPLATE_CREATE_ATTEMPTS + 1):
+            _run_unless(kubectl_ate, ["delete", "actor-template", name, "-a", ATESPACE], "NotFound")
+            try:
+                run([kubectl_ate, *create_args], input=manifest, text=True)
+                break
+            except subprocess.CalledProcessError:
+                if attempt == TEMPLATE_CREATE_ATTEMPTS:
+                    raise
+                print(
+                    f"[WARN] create actor-template {name} attempt {attempt} failed; "
+                    f"retrying in {TEMPLATE_CREATE_RETRY_SECS}s...",
+                    flush=True,
+                )
+                time.sleep(TEMPLATE_CREATE_RETRY_SECS)
     for name in template_names:
         print(f"Waiting for the {ATESPACE}/{name} golden snapshot...", flush=True)
         _wait_ready(kubectl_ate, name, timeout_secs)
