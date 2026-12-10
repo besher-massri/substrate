@@ -792,12 +792,30 @@ CLIENT_PRINCIPAL = "system:serviceaccount:ate-system:ate-client"
 
 
 def deploy_substrate(ate_args: Iterable[str] = ()) -> None:
+    """Deploy the ATE control-plane and data-plane via cmd/ate-setup.
+
+    Grants bootstrap ownership to both the kubectl-ate client and the
+    benchmark runner service account, and retries up to 3 times on
+    transient webhook or image-pull failures.
+    """
     env = {
         **os.environ,
         "ATE_API_AUTHZ_BOOTSTRAP_OWNERS": f"{CLIENT_PRINCIPAL},{BENCHMARK_RUNNER_PRINCIPAL}",
         "ATE_INGRESS_ALLOWED_SPIFFE_IDS": BENCHMARK_RUNNER_PRINCIPAL,
     }
-    run(["go", "run", "./cmd/ate-setup", "deploy", "ate-system", *(str(a) for a in ate_args)], env=env)
+    cmd = ["go", "run", "./cmd/ate-setup", "deploy", "ate-system", *(str(a) for a in ate_args)]
+    for attempt in range(1, 4):
+        try:
+            run(cmd, env=env)
+            return
+        except subprocess.CalledProcessError:
+            if attempt == 3:
+                raise
+            print(
+                f"[WARN] deploy_substrate attempt {attempt}/3 failed; retrying in 15s...",
+                flush=True,
+            )
+            time.sleep(15)
 
 
 def teardown_substrate(cluster_args: Iterable[str]) -> None:
@@ -900,6 +918,8 @@ def run_test(
     manifests_dir: str = MANIFESTS_DIR,
     workload_config: dict[str, Any] | None = None,
 ) -> tuple[str, ConfigMapData | None]:
+    """Render and submit a benchmark runner Job, wait for completion, tail
+    its logs, and delete the Job resource."""
     name = test["name"]
     job = job_name(name, commit)
     subs = {
@@ -939,9 +959,24 @@ def run_test(
         ]
     )
     print(f"Submitting Job {job}", flush=True)
-    subprocess.run(
-        ["kubectl", "apply", "-f", "-"], input=manifest, text=True, check=True
-    )
+    for _apply_try, _delay in enumerate((5, 10, 15, 20, 30), 1):
+        try:
+            subprocess.run(
+                ["kubectl", "apply", "--request-timeout=60s", "-f", "-"],
+                input=manifest,
+                text=True,
+                check=True,
+            )
+            break
+        except subprocess.CalledProcessError:
+            if _apply_try == 5:
+                raise
+            print(
+                f"[WARN] kubectl apply Job {job} attempt {_apply_try} failed; "
+                f"retrying in {_delay}s...",
+                flush=True,
+            )
+            time.sleep(_delay)
     timeout = parse_duration_seconds(test["duration"]) + 1800
     cm_data = None
     try:
