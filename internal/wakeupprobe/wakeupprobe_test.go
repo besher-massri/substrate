@@ -291,8 +291,8 @@ func TestWaitFast_RecoversQuicklyFromStalledFirstAttempt(t *testing.T) {
 				t.Fatalf("%s returned error: %v", tc.name, err)
 			}
 			elapsed := time.Since(start)
-			if elapsed >= RequestTimeout {
-				t.Errorf("%s took %v after stalled first dial, want < %v", tc.name, elapsed, RequestTimeout)
+			if elapsed >= 100*time.Millisecond {
+				t.Errorf("%s took %v after stalled first dial, want < 100ms", tc.name, elapsed)
 			}
 			if got := attempts.Load(); got < 2 {
 				t.Errorf("dial attempts = %d, want >= 2", got)
@@ -301,7 +301,68 @@ func TestWaitFast_RecoversQuicklyFromStalledFirstAttempt(t *testing.T) {
 	}
 }
 
-func TestFastAttemptTimeout(t *testing.T) {
+func TestWaitFast_SlowHandlerCompletesOnFirstAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wait func(ctx context.Context, probe *ateworkerpb.WakeupProbe, ip string, dial DialFunc) error
+	}{
+		{
+			name: "WaitAllFast",
+			wait: func(ctx context.Context, probe *ateworkerpb.WakeupProbe, ip string, dial DialFunc) error {
+				return WaitAllFast(ctx, []*ateworkerpb.Container{{Name: "app", WakeupProbe: probe}}, ip, dial)
+			},
+		},
+		{
+			name: "WaitFast",
+			wait: func(ctx context.Context, probe *ateworkerpb.WakeupProbe, ip string, dial DialFunc) error {
+				return WaitFast(ctx, "app", probe, ip, dial)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var handlerCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				handlerCalls.Add(1)
+				// Longer than the 15ms fast dial timeout, well below RequestTimeout (250ms).
+				time.Sleep(30 * time.Millisecond)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			ip, port := splitHostPort(t, srv.URL)
+			probe := &ateworkerpb.WakeupProbe{
+				HttpGet:        &ateworkerpb.HttpGetAction{Path: "/readyz", Port: int32(port)},
+				TimeoutSeconds: 2,
+			}
+
+			var dialAttempts atomic.Int32
+			baseDialer := &net.Dialer{}
+			dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+				dialAttempts.Add(1)
+				return baseDialer.DialContext(ctx, network, addr)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			start := time.Now()
+			if err := tc.wait(ctx, probe, ip, dial); err != nil {
+				t.Fatalf("%s returned error: %v", tc.name, err)
+			}
+			elapsed := time.Since(start)
+			if got := dialAttempts.Load(); got != 1 {
+				t.Errorf("%s dialAttempts = %d, want 1 (connected HTTP GET must not abort at 15ms dial timeout)", tc.name, got)
+			}
+			if got := handlerCalls.Load(); got != 1 {
+				t.Errorf("%s handlerCalls = %d, want 1", tc.name, got)
+			}
+			if elapsed >= RequestTimeout {
+				t.Errorf("%s took %v, want < %v", tc.name, elapsed, RequestTimeout)
+			}
+		})
+	}
+}
+
+func TestFastDialTimeout(t *testing.T) {
 	for attempt, want := range map[int]time.Duration{
 		1:  15 * time.Millisecond,
 		3:  15 * time.Millisecond,
@@ -310,8 +371,8 @@ func TestFastAttemptTimeout(t *testing.T) {
 		9:  RequestTimeout,
 		20: RequestTimeout,
 	} {
-		if got := fastAttemptTimeout(attempt); got != want {
-			t.Errorf("fastAttemptTimeout(%d) = %v, want %v", attempt, got, want)
+		if got := fastDialTimeout(attempt); got != want {
+			t.Errorf("fastDialTimeout(%d) = %v, want %v", attempt, got, want)
 		}
 	}
 }

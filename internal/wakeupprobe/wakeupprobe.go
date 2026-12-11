@@ -69,6 +69,37 @@ func newClient(dial DialFunc) *http.Client {
 	return &http.Client{Transport: tr, Timeout: RequestTimeout}
 }
 
+// dialTimeoutKey carries the per-attempt TCP dial timeout on the request
+// context for WaitFast/WaitAllFast.
+type dialTimeoutKey struct{}
+
+// newFastClient builds an HTTP client for WaitFast/WaitAllFast that applies
+// the per-attempt dial timeout from the request context strictly to TCP
+// connection establishment while keeping RequestTimeout for the HTTP response.
+// Keep-alives are disabled so each retry dials cleanly without reusing stale
+// connections.
+func newFastClient(dial DialFunc) *http.Client {
+	baseDial := dial
+	if baseDial == nil {
+		baseDial = (&net.Dialer{Timeout: RequestTimeout}).DialContext
+	}
+	timedDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if d, ok := ctx.Value(dialTimeoutKey{}).(time.Duration); ok && d > 0 && d < RequestTimeout {
+			dctx, cancel := context.WithTimeout(ctx, d)
+			defer cancel()
+			return baseDial(dctx, network, addr)
+		}
+		return baseDial(ctx, network, addr)
+	}
+	tr := &http.Transport{
+		DisableCompression:    true,
+		DisableKeepAlives:     true,
+		DialContext:           timedDial,
+		ResponseHeaderTimeout: RequestTimeout,
+	}
+	return &http.Client{Transport: tr, Timeout: RequestTimeout}
+}
+
 // WaitAll blocks until every container with a wakeup probe set reports 200 through dial,
 // or returns the first error. Containers without a probe are skipped (their
 // absence means "no wakeup gate").
@@ -76,16 +107,17 @@ func WaitAll(ctx context.Context, containers []*ateworkerpb.Container, actorIP s
 	return waitAll(ctx, containers, actorIP, dial, false)
 }
 
-// WaitAllFast is WaitAll with adaptive short per-attempt timeouts on the initial
+// WaitAllFast is WaitAll with adaptive short TCP dial timeouts on the initial
 // polls so a SYN silently dropped while a userspace netstack or restored
 // virtio-net ring finishes waking up is retried in milliseconds rather than
-// waiting out RequestTimeout (250ms).
+// waiting out RequestTimeout (250ms), while connected HTTP requests still get
+// the full RequestTimeout to respond.
 func WaitAllFast(ctx context.Context, containers []*ateworkerpb.Container, actorIP string, dial DialFunc) error {
 	return waitAll(ctx, containers, actorIP, dial, true)
 }
 
 // waitAll polls all containers with a configured WakeupProbe in parallel,
-// using adaptive fast initial attempt timeouts when fast is true.
+// using adaptive fast initial TCP dial timeouts when fast is true.
 func waitAll(ctx context.Context, containers []*ateworkerpb.Container, actorIP string, dial DialFunc, fast bool) error {
 	g, gctx := errgroup.WithContext(ctx)
 	for _, ac := range containers {
@@ -106,15 +138,15 @@ func Wait(ctx context.Context, containerName string, probe *ateworkerpb.WakeupPr
 	return waitWithMode(ctx, containerName, probe, actorIP, dial, false)
 }
 
-// WaitFast is Wait with adaptive short per-attempt timeouts on the first polls.
+// WaitFast is Wait with adaptive short TCP dial timeouts on the first polls.
 func WaitFast(ctx context.Context, containerName string, probe *ateworkerpb.WakeupProbe, actorIP string, dial DialFunc) error {
 	return waitWithMode(ctx, containerName, probe, actorIP, dial, true)
 }
 
-// fastAttemptTimeout returns the per-attempt HTTP probe timeout for the given
+// fastDialTimeout returns the per-attempt TCP dial timeout for the given
 // 1-based attempt number in fast mode, starting at 15ms for attempts 1-3,
 // stepping to 40ms for attempts 4-8, and falling back to RequestTimeout.
-func fastAttemptTimeout(attempt int) time.Duration {
+func fastDialTimeout(attempt int) time.Duration {
 	switch {
 	case attempt <= 3:
 		return 15 * time.Millisecond
@@ -126,7 +158,8 @@ func fastAttemptTimeout(attempt int) time.Duration {
 }
 
 // waitWithMode polls containerName's wakeup probe endpoint until HTTP 200 or
-// timeout, applying fastAttemptTimeout to early attempts when fast is true.
+// timeout, applying fastDialTimeout strictly to TCP connection establishment
+// on early attempts when fast is true.
 func waitWithMode(ctx context.Context, containerName string, probe *ateworkerpb.WakeupProbe, actorIP string, dial DialFunc, fast bool) error {
 	url, err := URL(probe, actorIP)
 	if err != nil {
@@ -137,9 +170,14 @@ func waitWithMode(ctx context.Context, containerName string, probe *ateworkerpb.
 		return fmt.Errorf("invalid wakeup probe config for %q: %w", containerName, err)
 	}
 
-	client := HTTPClient()
-	if dial != nil {
+	var client *http.Client
+	switch {
+	case fast:
+		client = newFastClient(dial)
+	case dial != nil:
 		client = newClient(dial)
+	default:
+		client = HTTPClient()
 	}
 	defer client.CloseIdleConnections()
 
@@ -159,16 +197,10 @@ func waitWithMode(ctx context.Context, containerName string, probe *ateworkerpb.
 
 		attempts++
 		attemptCtx := ctx
-		var cancel context.CancelFunc
 		if fast {
-			if d := fastAttemptTimeout(attempts); d < RequestTimeout {
-				attemptCtx, cancel = context.WithTimeout(ctx, d)
-			}
+			attemptCtx = context.WithValue(ctx, dialTimeoutKey{}, fastDialTimeout(attempts))
 		}
 		ok, err := tryOnce(attemptCtx, client, url)
-		if cancel != nil {
-			cancel()
-		}
 		if err != nil {
 			lastErr = err
 		}
