@@ -1410,80 +1410,289 @@ func restartedAt(t *testing.T, e *Env, kind, name string) bool {
 	return ok
 }
 
-func TestApplyOtelEndpointOverride(t *testing.T) {
-	const endpoint = "http://collector.benchmark.svc:4317"
+// applyOtelConfig and applyWithAPIServerEnvHash bake OtlpEndpoint into
+// ConfigMap/ate-otel-config before kube.Apply so a fresh install starts every
+// workload with the target endpoint on its first rollout (changed == false),
+// while an actual endpoint change on an existing cluster reports changed ==
+// true so the caller restarts and waits on consumers.
+func TestApplyOtelConfig(t *testing.T) {
+	const (
+		defaultEndpoint = "http://opentelemetry-collector.gke-managed-otel.svc.cluster.local:4317"
+		kindEndpoint    = "http://opentelemetry-collector.otel-system.svc:4317"
+		endpoint        = "http://collector.benchmark.svc:4317"
+		otherEndpoint   = "http://collector-b.benchmark.svc:4317"
+	)
 
-	t.Run("no endpoint configured is a no-op", func(t *testing.T) {
-		e := &Env{Cfg: &config.Config{}, Kube: fakeKube(t, otelConfig("http://default:4317"))}
-		if err := e.applyOtelEndpointOverride(t.Context()); err != nil {
-			t.Fatalf("applyOtelEndpointOverride() error = %v", err)
-		}
-		cm, _ := e.Kube.GetConfigMap(t.Context(), NamespaceAteSystem, otelConfigMap)
-		if cm.Data[otelEndpointKey] != "http://default:4317" {
-			t.Errorf("%s = %q, want the cluster default untouched", otelEndpointKey, cm.Data[otelEndpointKey])
-		}
-	})
+	for _, tc := range []struct {
+		name        string
+		kind        bool
+		existingCM  runtime.Object
+		otlp        string
+		wantChanged bool
+		wantData    string
+	}{
+		{
+			name:        "fresh install with empty override writes manifest default and requests no restart",
+			wantChanged: false,
+			wantData:    defaultEndpoint,
+		},
+		{
+			name:        "fresh kind install with empty override writes kind default and requests no restart",
+			kind:        true,
+			wantChanged: false,
+			wantData:    kindEndpoint,
+		},
+		{
+			name:        "fresh install with override writes target endpoint and requests no restart",
+			otlp:        endpoint,
+			wantChanged: false,
+			wantData:    endpoint,
+		},
+		{
+			name:        "fresh kind install with override preserves kind keys and requests no restart",
+			kind:        true,
+			otlp:        endpoint,
+			wantChanged: false,
+			wantData:    endpoint,
+		},
+		{
+			name:        "redeploy with unchanged default requests no restart",
+			existingCM:  otelConfig(defaultEndpoint),
+			wantChanged: false,
+			wantData:    defaultEndpoint,
+		},
+		{
+			name:        "redeploy with unchanged override requests no restart",
+			existingCM:  otelConfig(endpoint),
+			otlp:        endpoint,
+			wantChanged: false,
+			wantData:    endpoint,
+		},
+		{
+			name:        "existing cluster switching from default to override reports changed",
+			existingCM:  otelConfig(defaultEndpoint),
+			otlp:        endpoint,
+			wantChanged: true,
+			wantData:    endpoint,
+		},
+		{
+			name:        "existing cluster switching between overrides reports changed",
+			existingCM:  otelConfig(endpoint),
+			otlp:        otherEndpoint,
+			wantChanged: true,
+			wantData:    otherEndpoint,
+		},
+		{
+			name:        "existing cluster clearing override back to default reports changed",
+			existingCM:  otelConfig(endpoint),
+			wantChanged: true,
+			wantData:    defaultEndpoint,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var typed []runtime.Object
+			if tc.existingCM != nil {
+				typed = append(typed, tc.existingCM)
+			}
+			kc, dc := fakeDeleteKube(t, typed, nil)
+			appliedCM := &unstructured.Unstructured{}
+			dc.PrependReactor("patch", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if err := appliedCM.UnmarshalJSON(action.(k8stesting.PatchAction).GetPatch()); err != nil {
+					return true, nil, err
+				}
+				return true, appliedCM, nil
+			})
+			e := &Env{
+				Cfg:  &config.Config{Root: repoRoot(t), Kind: tc.kind, OtlpEndpoint: tc.otlp},
+				Kube: kc,
+			}
+			changed, err := e.applyOtelConfig(t.Context())
+			if err != nil {
+				t.Fatalf("applyOtelConfig() error = %v", err)
+			}
+			if changed != tc.wantChanged {
+				t.Errorf("applyOtelConfig() changed = %v, want %v", changed, tc.wantChanged)
+			}
+			got, _, _ := unstructured.NestedString(appliedCM.Object, "data", otelEndpointKey)
+			if got != tc.wantData {
+				t.Errorf("applied ate-otel-config %s = %q, want %q", otelEndpointKey, got, tc.wantData)
+			}
+			if tc.kind {
+				if interval, _, _ := unstructured.NestedString(appliedCM.Object, "data", "OTEL_METRIC_EXPORT_INTERVAL"); interval != "10000" {
+					t.Errorf("kind ate-otel-config OTEL_METRIC_EXPORT_INTERVAL = %q, want 10000", interval)
+				}
+			}
+		})
+	}
 
-	// Restarting when nothing changed makes the restart race the rollout the
-	// caller is about to wait on, and `rollout status` then times out.
-	t.Run("already correct restarts nothing", func(t *testing.T) {
+	// The ate-system bundle applied via applyWithAPIServerEnvHash also carries
+	// ConfigMap/ate-otel-config and must keep OtlpEndpoint rather than reverting
+	// it to the manifest default.
+	for _, tc := range []struct {
+		name     string
+		otlp     string
+		wantData string
+	}{
+		{name: "bundle apply keeps otlp override", otlp: endpoint, wantData: endpoint},
+		{name: "bundle apply keeps manifest default when override is empty", wantData: defaultEndpoint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kc, dc := fakeDeleteKube(t, nil, nil)
+			appliedCM := &unstructured.Unstructured{}
+			dc.PrependReactor("patch", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				obj := &unstructured.Unstructured{}
+				if err := obj.UnmarshalJSON(action.(k8stesting.PatchAction).GetPatch()); err != nil {
+					return true, nil, err
+				}
+				if obj.GetName() == otelConfigMap {
+					appliedCM = obj
+				}
+				return true, obj, nil
+			})
+			dc.PrependReactor("patch", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				obj := &unstructured.Unstructured{}
+				if err := obj.UnmarshalJSON(action.(k8stesting.PatchAction).GetPatch()); err != nil {
+					return true, nil, err
+				}
+				return true, obj, nil
+			})
+			const bundle = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ate-otel-config
+  namespace: ate-system
+data:
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://opentelemetry-collector.gke-managed-otel.svc.cluster.local:4317
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ate-api-server
+  namespace: ate-system
+spec:
+  template:
+    spec:
+      containers:
+      - name: ate-api-server
+        args: []
+`
+			e := &Env{
+				Cfg:  &config.Config{Root: repoRoot(t), OtlpEndpoint: tc.otlp},
+				Kube: kc,
+			}
+			if err := e.applyWithAPIServerEnvHash(t.Context(), []byte(bundle)); err != nil {
+				t.Fatalf("applyWithAPIServerEnvHash() error = %v", err)
+			}
+			got, _, _ := unstructured.NestedString(appliedCM.Object, "data", otelEndpointKey)
+			if got != tc.wantData {
+				t.Errorf("bundle ate-otel-config %s = %q, want %q", otelEndpointKey, got, tc.wantData)
+			}
+		})
+	}
+}
+
+func readyDeployment(name string) *appsv1.Deployment {
+	replicas := int32(1)
+	return &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: NamespaceAteSystem, Name: name, Generation: 1},
+		Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1,
+			Replicas:           1,
+			UpdatedReplicas:    1,
+			AvailableReplicas:  1,
+		},
+	}
+}
+
+func readyDaemonSet(name string) *appsv1.DaemonSet {
+	return &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: NamespaceAteSystem, Name: name, Generation: 1},
+		Spec: appsv1.DaemonSetSpec{
+			UpdateStrategy: appsv1.DaemonSetUpdateStrategy{Type: appsv1.RollingUpdateDaemonSetStrategyType},
+		},
+		Status: appsv1.DaemonSetStatus{
+			ObservedGeneration:     1,
+			DesiredNumberScheduled: 3,
+			UpdatedNumberScheduled: 3,
+			NumberAvailable:        3,
+		},
+	}
+}
+
+func TestRestartAndWaitOtelConsumers(t *testing.T) {
+	t.Run("restarts present consumers and skips absent ones", func(t *testing.T) {
 		e := &Env{
-			Cfg:  &config.Config{OtlpEndpoint: endpoint},
-			Kube: fakeKube(t, otelConfig(endpoint), apiServerDeployment()),
+			Cfg: &config.Config{},
+			Kube: fakeKube(t,
+				readyDeployment("ate-api-server"),
+				readyDeployment("atenet-egress"),
+				readyDeployment(k8sCredentialProviderDeployment),
+				readyDaemonSet("atelet"),
+			),
 		}
-		if err := e.applyOtelEndpointOverride(t.Context()); err != nil {
-			t.Fatalf("applyOtelEndpointOverride() error = %v", err)
+		if err := e.restartOtelConsumers(t.Context()); err != nil {
+			t.Fatalf("restartOtelConsumers() error = %v", err)
 		}
-		if restartedAt(t, e, "deployment", "ate-api-server") {
-			t.Error("ate-api-server was restarted even though the endpoint was unchanged")
-		}
-	})
-
-	t.Run("patches and restarts the consumers", func(t *testing.T) {
-		atelet := &appsv1.DaemonSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: NamespaceAteSystem,
-				Name:      "atelet",
-			},
-		}
-		egress := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: NamespaceAteSystem,
-				Name:      "atenet-egress",
-			},
-		}
-		provider := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: NamespaceAteSystem,
-				Name:      k8sCredentialProviderDeployment,
-			},
-		}
-		e := &Env{
-			Cfg:  &config.Config{OtlpEndpoint: endpoint},
-			Kube: fakeKube(t, otelConfig("http://default:4317"), apiServerDeployment(), egress, atelet, provider),
-		}
-
-		if err := e.applyOtelEndpointOverride(t.Context()); err != nil {
-			t.Fatalf("applyOtelEndpointOverride() error = %v", err)
-		}
-
-		cm, _ := e.Kube.GetConfigMap(t.Context(), NamespaceAteSystem, otelConfigMap)
-		if cm.Data[otelEndpointKey] != endpoint {
-			t.Errorf("%s = %q, want %q", otelEndpointKey, cm.Data[otelEndpointKey], endpoint)
-		}
-		// ate-controller and atenet-router are absent here: a deploy of one
-		// component has only that component, which is not an error.
-		if !restartedAt(t, e, "deployment", "ate-api-server") {
-			t.Error("ate-api-server was not restarted")
-		}
-		if !restartedAt(t, e, "deployment", "atenet-egress") {
-			t.Error("atenet-egress was not restarted")
-		}
-		if !restartedAt(t, e, "deployment", k8sCredentialProviderDeployment) {
-			t.Errorf("%s was not restarted", k8sCredentialProviderDeployment)
+		// ate-controller and atenet-router are absent: a single-component
+		// cluster may not have every workload, which is not an error.
+		for _, name := range []string{"ate-api-server", "atenet-egress", k8sCredentialProviderDeployment} {
+			if !restartedAt(t, e, "deployment", name) {
+				t.Errorf("deployment/%s was not restarted", name)
+			}
 		}
 		if !restartedAt(t, e, "daemonset", "atelet") {
-			t.Error("the atelet DaemonSet was not restarted")
+			t.Error("daemonset/atelet was not restarted")
+		}
+	})
+
+	t.Run("waitOtelConsumers waits on unskipped existing consumers and skips skipWait", func(t *testing.T) {
+		unreadyAPI := readyDeployment("ate-api-server")
+		unreadyAPI.Status.Conditions = []appsv1.DeploymentCondition{{
+			Type:   appsv1.DeploymentProgressing,
+			Reason: "ProgressDeadlineExceeded",
+		}}
+		e := &Env{
+			Cfg: &config.Config{RolloutTimeout: time.Second},
+			Kube: fakeKube(t,
+				unreadyAPI,
+				readyDeployment("ate-controller"),
+				readyDaemonSet("atelet"),
+			),
+		}
+		if err := e.waitOtelConsumers(t.Context()); err == nil || !strings.Contains(err.Error(), "ate-api-server") {
+			t.Fatalf("waitOtelConsumers() without skipWait error = %v, want error for ate-api-server", err)
+		}
+		if err := e.waitOtelConsumers(t.Context(), "ate-api-server"); err != nil {
+			t.Fatalf("waitOtelConsumers(skipWait=ate-api-server) error = %v", err)
+		}
+	})
+
+	t.Run("waitOtelConsumers fails when atelet rollout is still in progress", func(t *testing.T) {
+		rollingAtelet := readyDaemonSet("atelet")
+		rollingAtelet.Generation = 2
+		rollingAtelet.Status.ObservedGeneration = 1
+
+		cs := fake.NewClientset(readyDeployment("ate-api-server"), rollingAtelet)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		// Cancel right after RolloutStatus polls daemonset/atelet so the wait
+		// fails without sleeping for pollInterval.
+		var dsGets int
+		cs.PrependReactor("get", "daemonsets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			dsGets++
+			if dsGets >= 2 {
+				cancel()
+			}
+			return false, nil, nil
+		})
+		e := &Env{
+			Cfg:  &config.Config{RolloutTimeout: time.Second},
+			Kube: kube.NewFromClients(nil, cs, nil, cs.Discovery()),
+		}
+		err := e.waitOtelConsumers(ctx)
+		if err == nil || !strings.Contains(err.Error(), "daemonset/atelet") {
+			t.Fatalf("waitOtelConsumers() error = %v, want error waiting for daemonset/atelet", err)
 		}
 	})
 }
@@ -2244,8 +2453,15 @@ func fakeDeleteKube(t *testing.T, typed []runtime.Object, dyn []runtime.Object) 
 			{Name: "configmaps", Kind: "ConfigMap", Namespaced: true},
 			{Name: "services", Kind: "Service", Namespaced: true},
 			{Name: "secrets", Kind: "Secret", Namespaced: true},
+			{Name: "resourcequotas", Kind: "ResourceQuota", Namespaced: true},
 		}},
-		{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Kind: "Deployment", Namespaced: true}}},
+		{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{
+			{Name: "deployments", Kind: "Deployment", Namespaced: true},
+			{Name: "daemonsets", Kind: "DaemonSet", Namespaced: true},
+		}},
+		{GroupVersion: "policy/v1", APIResources: []metav1.APIResource{
+			{Name: "poddisruptionbudgets", Kind: "PodDisruptionBudget", Namespaced: true},
+		}},
 		{GroupVersion: "apiextensions.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "customresourcedefinitions", Kind: "CustomResourceDefinition"}}},
 		{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Kind: "NetworkPolicy", Namespaced: true}}},
 		{GroupVersion: "rbac.authorization.k8s.io/v1", APIResources: []metav1.APIResource{

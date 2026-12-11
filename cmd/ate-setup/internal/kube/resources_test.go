@@ -70,3 +70,27 @@ func TestDeleteDeploymentAndWait(t *testing.T) {
 		t.Errorf("DeleteDeploymentAndWait() of a missing Deployment = %v, want nil", err)
 	}
 }
+
+func TestDaemonSetExists(t *testing.T) {
+	ds := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Namespace: "ate-system", Name: "atelet"}}
+	c := &Client{Typed: kubefake.NewClientset(ds)}
+
+	for _, tc := range []struct {
+		name string
+		ds   string
+		want bool
+	}{
+		{name: "present", ds: "atelet", want: true},
+		{name: "absent", ds: "other", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := c.DaemonSetExists(t.Context(), "ate-system", tc.ds)
+			if err != nil {
+				t.Fatalf("DaemonSetExists(%s) error = %v", tc.ds, err)
+			}
+			if got != tc.want {
+				t.Errorf("DaemonSetExists(%s) = %v, want %v", tc.ds, got, tc.want)
+			}
+		})
+	}
+}

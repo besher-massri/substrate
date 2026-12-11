@@ -52,7 +52,7 @@ func TestK8sCredentialProviderManifestsAgree(t *testing.T) {
 	if !slices.Contains(envFromConfigMaps(dep), otelConfigMap) {
 		t.Errorf("deployment/%s does not load configmap/%s through envFrom, so its metrics go to localhost:4317", k8sCredentialProviderDeployment, otelConfigMap)
 	}
-	// applyOtelEndpointOverride must restart every Deployment that reads the
+	// restartOtelConsumers must restart every Deployment that reads the
 	// ConfigMap, or the pod keeps the old endpoint in its environment.
 	if !slices.Contains(otelOverrideDeployments, k8sCredentialProviderDeployment) {
 		t.Errorf("deployment/%s reads configmap/%s but is not in otelOverrideDeployments, so --otlp-endpoint does not restart it", k8sCredentialProviderDeployment, otelConfigMap)
