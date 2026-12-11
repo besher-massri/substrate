@@ -287,6 +287,10 @@ func StageMergedRootfs(ctx context.Context, bundleRootfs, upperBase, name, resto
 	// off, every copy-up is a full data copy and the upper is self-contained —
 	// the portability the find-paths comment above promises. (redirect_dir is
 	// path-based and travels fine, so it stays at the kernel default.)
+	// xino=off: workers lack CAP_DAC_READ_SEARCH, so xino=auto fails
+	// ovl_can_decode_fh and logs a KERN_WARNING fallback on every mount. On
+	// hosts with a serial console, that warning prints synchronously under
+	// console_lock.
 	// volatile: skip the sync overlayfs would otherwise do on this upper,
 	// including at umount. The upper is throwaway — it is tarred into the
 	// snapshot and then deleted — so the durability volatile gives up is
@@ -296,8 +300,7 @@ func StageMergedRootfs(ctx context.Context, bundleRootfs, upperBase, name, resto
 	// host should honor a setuid bit or device node in it. The guest sees the
 	// tree over virtio-fs under its own mount flags, so this changes nothing
 	// for it.
-	opts := "lowerdir=" + bundleRootfs + ",upperdir=" + upper + ",workdir=" + work +
-		",metacopy=off,index=off,volatile"
+	opts := mergedRootfsOverlayOptions(bundleRootfs, upper, work)
 	if err := unix.Mount("overlay", dst, "overlay", unix.MS_NOSUID|unix.MS_NODEV, opts); err != nil {
 		return fmt.Errorf("mounting merged rootfs overlay at %q: %w", dst, err)
 	}
@@ -309,6 +312,13 @@ func StageMergedRootfs(ctx context.Context, bundleRootfs, upperBase, name, resto
 		return fmt.Errorf("creating OCI mountpoints under %q: %w", dst, err)
 	}
 	return nil
+}
+
+// mergedRootfsOverlayOptions returns the mount(2) option string for a
+// container's host-merged rootfs overlay.
+func mergedRootfsOverlayOptions(bundleRootfs, upper, work string) string {
+	return "lowerdir=" + bundleRootfs + ",upperdir=" + upper + ",workdir=" + work +
+		",metacopy=off,index=off,xino=off,volatile"
 }
 
 // ensureOCIMountpoints creates the /proc, /sys and /dev mountpoints in a container
