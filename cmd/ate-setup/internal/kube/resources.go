@@ -75,22 +75,6 @@ func (c *Client) GetConfigMap(ctx context.Context, namespace, name string) (*cor
 	return cm, nil
 }
 
-// MergePatchConfigMap merges keys into a ConfigMap's data, leaving the rest of
-// it alone. Unlike an apply this claims no ownership of the keys it does not
-// name, which is what lets the otel endpoint override amend a ConfigMap the
-// bundle owns.
-func (c *Client) MergePatchConfigMap(ctx context.Context, namespace, name string, data map[string]string) error {
-	patch, err := json.Marshal(map[string]any{"data": data})
-	if err != nil {
-		return fmt.Errorf("while building the patch for configmap %s/%s: %w", namespace, name, err)
-	}
-	if _, err := c.Typed.CoreV1().ConfigMaps(namespace).Patch(
-		ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-		return fmt.Errorf("while patching configmap %s/%s: %w", namespace, name, err)
-	}
-	return nil
-}
-
 // GetSecret returns a Secret, or nil when it does not exist.
 func (c *Client) GetSecret(ctx context.Context, namespace, name string) (*corev1.Secret, error) {
 	secret, err := c.Typed.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
@@ -158,6 +142,18 @@ func (c *Client) DeleteDeploymentAndWait(ctx context.Context, namespace, name st
 func (c *Client) DeploymentExists(ctx context.Context, namespace, name string) (bool, error) {
 	dep, err := c.GetDeployment(ctx, namespace, name)
 	return dep != nil, err
+}
+
+// DaemonSetExists reports whether a DaemonSet is present.
+func (c *Client) DaemonSetExists(ctx context.Context, namespace, name string) (bool, error) {
+	_, err := c.Typed.AppsV1().DaemonSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("while getting daemonset %s/%s: %w", namespace, name, err)
+	}
+	return true, nil
 }
 
 // PatchDeployment applies a strategic merge patch to a Deployment. This is the

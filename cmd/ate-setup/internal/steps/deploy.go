@@ -145,11 +145,8 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 	}
 
 	// Ahead of the bundle below, for the same reason as the namespace: the
-	// workloads pull these ConfigMaps in via envFrom, and a container whose
-	// envFrom target is missing will not start.
-	if err := e.applyOtelConfig(ctx); err != nil {
-		return err
-	}
+	// objectstore-plugin sidecars pull these storage settings in via envFrom,
+	// and a container whose envFrom target is missing will not start.
 	if err := e.applyStorageConfig(ctx); err != nil {
 		return err
 	}
@@ -173,6 +170,14 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 	}
 	// Before the bundle, which starts ate-controller on the real data plane.
 	if err := e.removeFakeWorkersync(ctx); err != nil {
+		return err
+	}
+	// Ahead of the bundle below: every workload pulls this ConfigMap in via
+	// envFrom, and a container whose envFrom target is missing will not start.
+	// Applying it after postgres setup and image resolution ensures a failed
+	// build cannot leave ate-otel-config mutated before the restart check runs.
+	otelChanged, err := e.applyOtelConfig(ctx)
+	if err != nil {
 		return err
 	}
 	if err := e.applyWithAPIServerEnvHash(ctx, manifests); err != nil {
@@ -211,6 +216,11 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 			return err
 		}
 	}
+	if otelChanged {
+		if err := e.restartOtelConsumers(ctx); err != nil {
+			return err
+		}
+	}
 
 	log.Step("Waiting for ATE system components to be ready...")
 	type rollout struct{ kind, name string }
@@ -224,8 +234,15 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 	for _, name := range e.gatewayDeployments(providers) {
 		waits = append(waits, rollout{kube.KindDeployment, name})
 	}
+	waited := make([]string, 0, len(waits))
 	for _, w := range waits {
 		if err := e.Kube.RolloutStatus(ctx, w.kind, e.Namespace(), w.name, e.Cfg.RolloutTimeout); err != nil {
+			return err
+		}
+		waited = append(waited, w.name)
+	}
+	if otelChanged {
+		if err := e.waitOtelConsumers(ctx, waited...); err != nil {
 			return err
 		}
 	}
@@ -235,10 +252,7 @@ func (e *Env) DeployAteSystem(ctx context.Context, opts DeployOptions) error {
 	if err := e.RegisterExternalVolumeClasses(ctx, opts.SetupCSI); err != nil {
 		return err
 	}
-	if err := e.waitFakeWorkersync(ctx); err != nil {
-		return err
-	}
-	return e.applyOtelEndpointOverride(ctx)
+	return e.waitFakeWorkersync(ctx)
 }
 
 // credentialProviders is the provider selection for atenet-egress, the only
@@ -441,13 +455,7 @@ func (e *Env) DeployAteAPIServer(ctx context.Context) error {
 	if err := e.EnsureAPIServerPrerequisites(ctx); err != nil {
 		return err
 	}
-	if err := e.applyOtelConfig(ctx); err != nil {
-		return err
-	}
 	if err := e.applyStorageConfig(ctx); err != nil {
-		return err
-	}
-	if err := e.applyOtelEndpointOverride(ctx); err != nil {
 		return err
 	}
 	postgres, err := e.planPostgres(ctx)
@@ -463,6 +471,10 @@ func (e *Env) DeployAteAPIServer(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	otelChanged, err := e.applyOtelConfig(ctx)
+	if err != nil {
+		return err
+	}
 	if err := e.applyWithAPIServerEnvHash(ctx, manifest); err != nil {
 		return err
 	}
@@ -475,10 +487,18 @@ func (e *Env) DeployAteAPIServer(ctx context.Context) error {
 	if err := e.deployIDPServer(ctx); err != nil {
 		return err
 	}
+	if otelChanged {
+		if err := e.restartOtelConsumers(ctx); err != nil {
+			return err
+		}
+	}
 	for _, name := range []string{"ate-api-server", "ate-idp-server"} {
 		if err := e.Kube.RolloutStatus(ctx, kube.KindDeployment, e.Namespace(), name, e.Cfg.RolloutTimeout); err != nil {
 			return err
 		}
+	}
+	if otelChanged {
+		return e.waitOtelConsumers(ctx, "ate-api-server")
 	}
 	return nil
 }
@@ -504,18 +524,33 @@ func (e *Env) DeployAteController(ctx context.Context) error {
 	if err := e.EnsureAteSystemNamespace(ctx); err != nil {
 		return err
 	}
-	if err := e.applyOtelConfig(ctx); err != nil {
-		return err
-	}
 	manifest, err := e.render(e.Cfg.Manifest("ate-controller.yaml"))
 	if err != nil {
 		return err
 	}
-	if err := e.ResolveAndApplyBytes(ctx, manifest); err != nil {
+	manifest, err = e.ResolveManifestBytes(ctx, manifest)
+	if err != nil {
 		return err
+	}
+	otelChanged, err := e.applyOtelConfig(ctx)
+	if err != nil {
+		return err
+	}
+	if err := e.Kube.ApplyBytes(ctx, manifest); err != nil {
+		return err
+	}
+	if otelChanged {
+		if err := e.restartOtelConsumers(ctx); err != nil {
+			return err
+		}
 	}
 	if err := e.Kube.RolloutStatus(ctx, kube.KindDeployment, e.Namespace(), "ate-controller", e.Cfg.RolloutTimeout); err != nil {
 		return err
+	}
+	if otelChanged {
+		if err := e.waitOtelConsumers(ctx, "ate-controller"); err != nil {
+			return err
+		}
 	}
 	return e.waitFakeWorkersync(ctx)
 }
@@ -629,13 +664,7 @@ func (e *Env) DeployAtelet(ctx context.Context) error {
 	if err := e.EnsureAteSystemNamespace(ctx); err != nil {
 		return err
 	}
-	if err := e.applyOtelConfig(ctx); err != nil {
-		return err
-	}
 	if err := e.applyStorageConfig(ctx); err != nil {
-		return err
-	}
-	if err := e.applyOtelEndpointOverride(ctx); err != nil {
 		return err
 	}
 
@@ -647,11 +676,25 @@ func (e *Env) DeployAtelet(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	otelChanged, err := e.applyOtelConfig(ctx)
+	if err != nil {
+		return err
+	}
 	if err := e.Kube.ApplyBytes(ctx, manifest); err != nil {
 		return err
 	}
+	if otelChanged {
+		if err := e.restartOtelConsumers(ctx); err != nil {
+			return err
+		}
+	}
 	if err := e.Kube.RolloutStatus(ctx, kube.KindDaemonSet, e.Namespace(), "atelet", e.Cfg.RolloutTimeout); err != nil {
 		return err
+	}
+	if otelChanged {
+		if err := e.waitOtelConsumers(ctx, "atelet"); err != nil {
+			return err
+		}
 	}
 	return e.waitFakeWorkersync(ctx)
 }
@@ -686,10 +729,8 @@ func (e *Env) DeployAtenet(ctx context.Context) error {
 	if err := e.EnsureAteSystemNamespace(ctx); err != nil {
 		return err
 	}
-	if err := e.applyOtelConfig(ctx); err != nil {
-		return err
-	}
-	if err := e.applyOtelEndpointOverride(ctx); err != nil {
+	otelChanged, err := e.applyOtelConfig(ctx)
+	if err != nil {
 		return err
 	}
 
@@ -721,11 +762,20 @@ func (e *Env) DeployAtenet(ctx context.Context) error {
 			return err
 		}
 	}
+	if otelChanged {
+		if err := e.restartOtelConsumers(ctx); err != nil {
+			return err
+		}
+	}
 
-	for _, name := range e.gatewayDeployments(providers) {
+	gateways := e.gatewayDeployments(providers)
+	for _, name := range gateways {
 		if err := e.Kube.RolloutStatus(ctx, kube.KindDeployment, e.Namespace(), name, e.Cfg.RolloutTimeout); err != nil {
 			return err
 		}
+	}
+	if otelChanged {
+		return e.waitOtelConsumers(ctx, gateways...)
 	}
 	return nil
 }

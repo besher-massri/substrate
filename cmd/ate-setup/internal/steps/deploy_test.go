@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
@@ -33,6 +34,7 @@ import (
 	ktesting "k8s.io/client-go/testing"
 
 	"go.ate.dev/substrate/cmd/ate-setup/internal/config"
+	"go.ate.dev/substrate/cmd/ate-setup/internal/images"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/kube"
 )
 
@@ -573,6 +575,160 @@ func TestDeployAtenetRemovesSkippedGateways(t *testing.T) {
 	}
 }
 
+// DeployAtenet applies ate-otel-config with OtlpEndpoint directly: a fresh
+// install or unchanged redeploy triggers zero restarts, while changing the
+// endpoint on an existing cluster restarts consumers and waits for them to
+// finish rolling out before returning.
+func TestDeployAtenetOtelOrdering(t *testing.T) {
+	const (
+		defaultEndpoint = "http://opentelemetry-collector.gke-managed-otel.svc.cluster.local:4317"
+		oldEndpoint     = "http://old-collector.svc:4317"
+		newEndpoint     = "http://new-collector.svc:4317"
+	)
+
+	crds, err := (&Env{Cfg: &config.Config{Root: repoRoot(t)}}).generatedCRDs()
+	if err != nil {
+		t.Fatalf("generatedCRDs() error = %v", err)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		existingCM   *corev1.ConfigMap
+		otlp         string
+		wantEndpoint string
+		wantRestart  bool
+	}{
+		{
+			name:         "fresh install with override triggers no restart",
+			otlp:         newEndpoint,
+			wantEndpoint: newEndpoint,
+			wantRestart:  false,
+		},
+		{
+			name:         "unchanged redeploy triggers no restart",
+			existingCM:   otelConfig(newEndpoint),
+			otlp:         newEndpoint,
+			wantEndpoint: newEndpoint,
+			wantRestart:  false,
+		},
+		{
+			name:         "endpoint change restarts consumers and waits for rollout",
+			existingCM:   otelConfig(oldEndpoint),
+			otlp:         newEndpoint,
+			wantEndpoint: newEndpoint,
+			wantRestart:  true,
+		},
+		{
+			name:         "clearing override restores default, restarts consumers, and waits",
+			existingCM:   otelConfig(oldEndpoint),
+			wantEndpoint: defaultEndpoint,
+			wantRestart:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dyn []runtime.Object
+			for _, obj := range crds {
+				dyn = append(dyn, obj.DeepCopy())
+			}
+			typed := []runtime.Object{
+				&corev1.Namespace{
+					ObjectMeta: metav1.ObjectMeta{Name: NamespaceAteSystem},
+					Status:     corev1.NamespaceStatus{Phase: corev1.NamespaceActive},
+				},
+				readyDeployment("ate-api-server"),
+				readyDaemonSet("atelet"),
+			}
+			if tc.existingCM != nil {
+				typed = append(typed, tc.existingCM.DeepCopy())
+			}
+
+			k, dc := fakeDeleteKube(t, typed, dyn)
+			appliedCM := &unstructured.Unstructured{}
+			dc.PrependReactor("patch", "*", func(action ktesting.Action) (bool, runtime.Object, error) {
+				if action.GetResource().Resource == "configmaps" {
+					if err := appliedCM.UnmarshalJSON(action.(ktesting.PatchAction).GetPatch()); err != nil {
+						return true, nil, err
+					}
+					return true, appliedCM, nil
+				}
+				return true, nil, nil
+			})
+
+			var events []string
+			fakeCS := k.Typed.(*fake.Clientset)
+			fakeCS.PrependReactor("patch", "deployments", func(action ktesting.Action) (bool, runtime.Object, error) {
+				events = append(events, "restart:deployment/"+action.(ktesting.PatchAction).GetName())
+				return false, nil, nil
+			})
+			fakeCS.PrependReactor("get", "deployments", func(action ktesting.Action) (bool, runtime.Object, error) {
+				events = append(events, "get:deployment/"+action.(ktesting.GetAction).GetName())
+				return false, nil, nil
+			})
+			fakeCS.PrependReactor("patch", "daemonsets", func(action ktesting.Action) (bool, runtime.Object, error) {
+				events = append(events, "restart:daemonset/"+action.(ktesting.PatchAction).GetName())
+				return false, nil, nil
+			})
+			fakeCS.PrependReactor("get", "daemonsets", func(action ktesting.Action) (bool, runtime.Object, error) {
+				events = append(events, "get:daemonset/"+action.(ktesting.GetAction).GetName())
+				return false, nil, nil
+			})
+
+			e := &Env{
+				Cfg: &config.Config{
+					Root:           repoRoot(t),
+					NoAtenetRouter: true,
+					NoAtenetEgress: true,
+					OtlpEndpoint:   tc.otlp,
+					RolloutTimeout: time.Second,
+				},
+				Kube: k,
+			}
+			if err := e.DeployAtenet(t.Context()); err != nil {
+				t.Fatalf("DeployAtenet() error = %v", err)
+			}
+			// Snapshot events before calling restartedAt, which issues its own
+			// Get calls against the fake clientset.
+			deployEvents := slices.Clone(events)
+			got, _, _ := unstructured.NestedString(appliedCM.Object, "data", otelEndpointKey)
+			if got != tc.wantEndpoint {
+				t.Errorf("applied ate-otel-config %s = %q, want %q", otelEndpointKey, got, tc.wantEndpoint)
+			}
+			if restartedAt(t, e, "deployment", "ate-api-server") != tc.wantRestart {
+				t.Errorf("ate-api-server restarted = %v, want %v", !tc.wantRestart, tc.wantRestart)
+			}
+			if restartedAt(t, e, "daemonset", "atelet") != tc.wantRestart {
+				t.Errorf("daemonset/atelet restarted = %v, want %v", !tc.wantRestart, tc.wantRestart)
+			}
+			if tc.wantRestart {
+				// Each waited consumer performs an existence Get followed by a
+				// RolloutStatus Get after its restart patch.
+				for _, target := range []string{"deployment/ate-api-server", "daemonset/atelet"} {
+					restartIdx := slices.Index(deployEvents, "restart:"+target)
+					if restartIdx < 0 {
+						t.Errorf("missing restart:%s in deploy events %v", target, deployEvents)
+						continue
+					}
+					getsAfter := 0
+					for _, ev := range deployEvents[restartIdx+1:] {
+						if ev == "get:"+target {
+							getsAfter++
+						}
+					}
+					if getsAfter < 2 {
+						t.Errorf("expected existence check and RolloutStatus for %s after restart, got %d gets in %v", target, getsAfter, deployEvents)
+					}
+				}
+			} else {
+				for _, ev := range deployEvents {
+					if strings.HasPrefix(ev, "restart:") {
+						t.Errorf("unexpected restart event %q in %v", ev, deployEvents)
+					}
+				}
+			}
+		})
+	}
+}
+
 // Only atenet-egress calls a credential provider, so an install without it
 // needs no provider selection and uses none.
 func TestCredentialProvidersWithoutEgress(t *testing.T) {
@@ -667,12 +823,16 @@ func TestDeployChecksEgressUpstreamCABundleFirst(t *testing.T) {
 }
 
 // DeployAteAPIServer and DeployAtelet apply ate-storage-config (and
-// ate-storage-credentials on kind) before applyOtelEndpointOverride restarts
+// ate-storage-credentials on kind) before restartOtelConsumers restarts
 // workloads, so restarted pods see the storage settings.
 func TestDeployAppliesStorageConfigBeforeOtelOverride(t *testing.T) {
-	const endpoint = "http://collector.benchmark.svc:4317"
+	const (
+		endpoint = "http://collector.benchmark.svc:4317"
+		digest   = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	)
 	stop := errors.New("stop at rollout restart")
 	root := repoRoot(t)
+	src := images.Source{Repo: "example.com/substrate", Tag: "v1.2.3"}
 	crds, err := (&Env{Cfg: &config.Config{Root: root}}).generatedCRDs()
 	if err != nil {
 		t.Fatalf("generatedCRDs() error = %v", err)
@@ -686,13 +846,15 @@ func TestDeployAppliesStorageConfigBeforeOtelOverride(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{
-				Root:                  root,
-				Kind:                  true,
-				SnapshotLocation:      "gs://bucket/",
-				ActorJWTAlgorithm:     "ES256",
-				PostgresReadWriteRole: config.DefaultPostgresReadWriteRole,
-				PostgresOwnerRole:     config.DefaultPostgresOwnerRole,
-				OtlpEndpoint:          endpoint,
+				Root:                              root,
+				Kind:                              true,
+				Images:                            src,
+				SnapshotLocation:                  "gs://bucket/",
+				ActorJWTAlgorithm:                 "ES256",
+				PostgresReadWriteConnectionString: "postgresql://rw@postgres.example/atepg",
+				PostgresReadWriteRole:             config.DefaultPostgresReadWriteRole,
+				PostgresOwnerRole:                 config.DefaultPostgresOwnerRole,
+				OtlpEndpoint:                      endpoint,
 			}
 			var dyn []runtime.Object
 			for _, obj := range crds {
@@ -709,23 +871,35 @@ func TestDeployAppliesStorageConfigBeforeOtelOverride(t *testing.T) {
 			}, dyn)
 
 			var applied []string
+			appliedOtelCM := &unstructured.Unstructured{}
 			dc.PrependReactor("patch", "*", func(a ktesting.Action) (bool, runtime.Object, error) {
 				if p, ok := a.(ktesting.PatchAction); ok {
 					applied = append(applied, p.GetResource().Resource+"/"+p.GetName())
+					if p.GetResource().Resource == "configmaps" && p.GetName() == otelConfigMap {
+						if err := appliedOtelCM.UnmarshalJSON(p.GetPatch()); err != nil {
+							return true, nil, err
+						}
+					}
 				}
 				return true, nil, nil
 			})
 			k.Typed.(*fake.Clientset).PrependReactor("patch", "deployments", func(ktesting.Action) (bool, runtime.Object, error) {
 				return true, nil, stop
 			})
-			e := &Env{Cfg: cfg, Kube: k}
+			e := &Env{
+				Cfg:  cfg,
+				Kube: k,
+				resolver: images.NewPrebuilt(src, func(context.Context, string) (string, error) {
+					return digest, nil
+				}),
+			}
 
 			if err := tc.deploy(t.Context(), e); !errors.Is(err, stop) {
 				t.Fatalf("error = %v, want %v", err, stop)
 			}
-			cm, err := e.Kube.GetConfigMap(t.Context(), NamespaceAteSystem, otelConfigMap)
-			if err != nil || cm == nil || cm.Data[otelEndpointKey] != endpoint {
-				t.Fatalf("%s = %v (%v), want %s=%q", otelConfigMap, cm, err, otelEndpointKey, endpoint)
+			got, _, _ := unstructured.NestedString(appliedOtelCM.Object, "data", otelEndpointKey)
+			if got != endpoint {
+				t.Fatalf("applied %s %s = %q, want %q", otelConfigMap, otelEndpointKey, got, endpoint)
 			}
 			for _, want := range []string{"configmaps/ate-storage-config", "secrets/ate-storage-credentials"} {
 				if !slices.Contains(applied, want) {

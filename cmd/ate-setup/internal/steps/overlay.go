@@ -29,11 +29,13 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/kustomize/kyaml/kio"
 	"sigs.k8s.io/kustomize/kyaml/yaml"
 
 	"go.ate.dev/substrate/cmd/ate-setup/internal/config"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/images"
+	"go.ate.dev/substrate/cmd/ate-setup/internal/kube"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/kustomize"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/log"
 )
@@ -852,9 +854,61 @@ func (e *Env) otelConfigPath() string {
 	return e.Cfg.Manifest("ate-otel-config.yaml")
 }
 
-// applyOtelConfig applies the environment's ate-otel-config ConfigMap.
-func (e *Env) applyOtelConfig(ctx context.Context) error {
-	return e.Kube.ApplyPath(ctx, e.otelConfigPath())
+// setOtelEndpoint sets OTEL_EXPORTER_OTLP_ENDPOINT on any ConfigMap named
+// ate-otel-config in objs when endpoint is non-empty, and returns the
+// resulting endpoint and whether the ConfigMap was found.
+func setOtelEndpoint(objs []*unstructured.Unstructured, endpoint string) (string, bool, error) {
+	var desired string
+	var found bool
+	for _, obj := range objs {
+		if obj.GetKind() != "ConfigMap" || obj.GetName() != otelConfigMap {
+			continue
+		}
+		found = true
+		if endpoint != "" {
+			if err := unstructured.SetNestedField(obj.Object, endpoint, "data", otelEndpointKey); err != nil {
+				return "", false, fmt.Errorf("setting %s on %s: %w", otelEndpointKey, kube.Describe(obj), err)
+			}
+			desired = endpoint
+			continue
+		}
+		val, _, err := unstructured.NestedString(obj.Object, "data", otelEndpointKey)
+		if err != nil {
+			return "", false, fmt.Errorf("reading %s from %s: %w", otelEndpointKey, kube.Describe(obj), err)
+		}
+		desired = val
+	}
+	return desired, found, nil
+}
+
+// applyOtelConfig applies the environment's ate-otel-config ConfigMap with
+// e.Cfg.OtlpEndpoint set before the apply, so workloads start with the target
+// collector address on their first rollout. It reports whether an existing
+// ConfigMap's endpoint changed, so the caller can restart and wait on
+// consumers that read it through envFrom.
+func (e *Env) applyOtelConfig(ctx context.Context) (bool, error) {
+	prev, err := e.Kube.GetConfigMap(ctx, e.Namespace(), otelConfigMap)
+	if err != nil {
+		return false, err
+	}
+	objs, err := kube.LoadPath(e.otelConfigPath())
+	if err != nil {
+		return false, err
+	}
+	desired, found, err := setOtelEndpoint(objs, e.Cfg.OtlpEndpoint)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, fmt.Errorf("%s has no configmap/%s", e.otelConfigPath(), otelConfigMap)
+	}
+	if e.Cfg.OtlpEndpoint != "" && (prev == nil || prev.Data[otelEndpointKey] != desired) {
+		log.Infof("Overriding %s with %s", otelEndpointKey, desired)
+	}
+	if err := e.Kube.Apply(ctx, objs); err != nil {
+		return false, err
+	}
+	return prev != nil && prev.Data[otelEndpointKey] != desired, nil
 }
 
 // storageConfigPath returns the environment's ate-storage-config ConfigMap,
@@ -882,44 +936,16 @@ const otelEndpointKey = "OTEL_EXPORTER_OTLP_ENDPOINT"
 
 // otelOverrideDeployments are the control plane Deployments that read
 // ate-otel-config. ate-controller additionally copies the values onto the
-// worker pods it creates, so one patch reaches the whole system. The bundled
+// worker pods it creates, so one update reaches the whole system. The bundled
 // credential provider is present only when the k8s.io provider is selected;
 // the restart skips a Deployment that does not exist.
 var otelOverrideDeployments = []string{"ate-api-server", "ate-controller", "atenet-router", "atenet-egress", k8sCredentialProviderDeployment}
 
-// applyOtelEndpointOverride points all control plane telemetry at a different
-// collector for the duration of a measurement. See
-// benchmarking/telemetry/README.md.
-//
-// Call this AFTER every apply: the ate-system bundle carries its own copy of
-// ate-otel-config, so applying it replaces an earlier patch and the endpoint
-// silently returns to the cluster default.
-//
-// A ConfigMap change starts no rollout, because the pod template stays the
-// same, so the consumers have to be restarted. Only on an actual change: a
-// restart during the bundle's rollout makes the two compete, and the rollout
-// wait can then exceed its timeout. An absent workload is not an error,
-// because a single-component deploy has only that component.
-func (e *Env) applyOtelEndpointOverride(ctx context.Context) error {
-	endpoint := e.Cfg.OtlpEndpoint
-	if endpoint == "" {
-		return nil
-	}
-
-	cm, err := e.Kube.GetConfigMap(ctx, e.Namespace(), otelConfigMap)
-	if err != nil {
-		return err
-	}
-	if cm != nil && cm.Data[otelEndpointKey] == endpoint {
-		return nil
-	}
-
-	log.Infof("Overriding %s with %s", otelEndpointKey, endpoint)
-	if err := e.Kube.MergePatchConfigMap(ctx, e.Namespace(), otelConfigMap,
-		map[string]string{otelEndpointKey: endpoint}); err != nil {
-		return err
-	}
-
+// restartOtelConsumers restarts every control plane workload that reads
+// ate-otel-config through envFrom. A ConfigMap change leaves pod templates
+// unchanged, so existing pods keep the old endpoint without a restart. Absent
+// workloads are skipped.
+func (e *Env) restartOtelConsumers(ctx context.Context) error {
 	now := time.Now()
 	for _, name := range otelOverrideDeployments {
 		if err := e.Kube.RolloutRestartDeployment(ctx, e.Namespace(), name, now); err != nil {
@@ -927,4 +953,37 @@ func (e *Env) applyOtelEndpointOverride(ctx context.Context) error {
 		}
 	}
 	return e.Kube.RolloutRestart(ctx, e.Namespace(), "atelet", now)
+}
+
+// waitOtelConsumers waits for RolloutStatus on every existing control plane
+// workload that reads ate-otel-config, skipping any names in skipWait that the
+// caller already waited on.
+func (e *Env) waitOtelConsumers(ctx context.Context, skipWait ...string) error {
+	for _, name := range otelOverrideDeployments {
+		if slices.Contains(skipWait, name) {
+			continue
+		}
+		exists, err := e.Kube.DeploymentExists(ctx, e.Namespace(), name)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		if err := e.Kube.RolloutStatus(ctx, kube.KindDeployment, e.Namespace(), name, e.Cfg.RolloutTimeout); err != nil {
+			return err
+		}
+	}
+	if !slices.Contains(skipWait, "atelet") {
+		exists, err := e.Kube.DaemonSetExists(ctx, e.Namespace(), "atelet")
+		if err != nil {
+			return err
+		}
+		if exists {
+			if err := e.Kube.RolloutStatus(ctx, kube.KindDaemonSet, e.Namespace(), "atelet", e.Cfg.RolloutTimeout); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
