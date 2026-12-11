@@ -524,7 +524,10 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	// host upper, mounted into the shared dir) + durable-dir and CSI volumes (if any),
 	// and start the ONE virtiofsd that serves them all. CH connects to it at vm.create
 	// and demand-pages for the actor's lifetime, so ateworker owns the process (killed in teardownActor).
-	leaf, err := cgroup.OpenActorLeaf(actorUID, sizing.EffectiveContainerMilliCPU(p.size.MilliCPU), s.leafMemoryHigh(p.size.MemoryBytes))
+	// Open unlimited during boot and restore steady cpu.max + DefaultCPUWeight once
+	// ingress is active, matching restoreMemoryFidelity.
+	steadyMilliCPU := sizing.EffectiveContainerMilliCPU(p.size.MilliCPU)
+	leaf, err := cgroup.OpenActorLeaf(actorUID, 0, s.leafMemoryHigh(p.size.MemoryBytes))
 	if err != nil {
 		return err
 	}
@@ -629,13 +632,6 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	}
 	tContainers := time.Now()
 
-	s.lowerActorWeightToSteady(ctx, leaf)
-	defer func() {
-		if retErr != nil {
-			s.raiseActorWeightForTransition(ctx, actorUID)
-		}
-	}()
-
 	// Block until every wakeup-probe-enabled container reports 200.
 	if err := wakeupprobe.WaitAll(ctx, containers, actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(actorUID))); err != nil {
 		return fmt.Errorf("while waiting for container wakeup probe: %w", err)
@@ -654,6 +650,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	if err := s.tunnel.ActivateIngress(p.attribution(), s.sandboxDialer(p.actorUID)); err != nil {
 		return err
 	}
+	s.lowerActorToSteady(ctx, leaf, steadyMilliCPU)
 	ra.memory.Resume(uint64(s.leafMemoryHigh(p.size.MemoryBytes)))
 	s.setRunningVM(actorUID, ra)
 	go s.watchVM(p.attribution(), p.actorDirs, ra)

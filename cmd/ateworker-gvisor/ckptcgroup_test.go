@@ -144,8 +144,8 @@ func TestIsolateCheckpointCacheMovesOnlyTheSentry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("isolateCheckpointCache: %v", err)
 	}
-	if ckptWeightAtMove != "1000" {
-		t.Errorf("checkpoint cpu.weight at movePID = %q, want \"1000\"", ckptWeightAtMove)
+	if ckptWeightAtMove != "10000" {
+		t.Errorf("checkpoint cpu.weight at movePID = %q, want \"10000\"", ckptWeightAtMove)
 	}
 	if leafWeightAtMove != "100" {
 		t.Errorf("sandbox leaf cpu.weight at movePID = %q, want \"100\"", leafWeightAtMove)
@@ -156,11 +156,11 @@ func TestIsolateCheckpointCacheMovesOnlyTheSentry(t *testing.T) {
 	if got := mustRead(t, filepath.Join(dir, "cpu.max")); got != "200000 100000\n" {
 		t.Errorf("checkpoint cpu.max = %q, want \"200000 100000\\n\"", got)
 	}
-	if got := cpuWeight(t, dir); got != "1000" {
-		t.Errorf("checkpoint cpu.weight = %q, want \"1000\"", got)
+	if got := cpuWeight(t, dir); got != "10000" {
+		t.Errorf("checkpoint cpu.weight = %q, want \"10000\"", got)
 	}
-	if got := cpuWeight(t, f.leaf); got != "1000" {
-		t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want \"1000\"", got)
+	if got := cpuWeight(t, f.leaf); got != "10000" {
+		t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want \"10000\"", got)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "memory.max")); !os.IsNotExist(err) {
 		t.Errorf("checkpoint memory.max should not be set, stat err = %v", err)
@@ -211,8 +211,8 @@ func TestSetSandboxCPUWeight(t *testing.T) {
 
 	// Transitions between TransitionCPUWeight and DefaultCPUWeight.
 	s.setSandboxCPUWeight(context.Background(), testActorUID, cgroup.TransitionCPUWeight)
-	if got := cpuWeight(t, f.leaf); got != "1000" {
-		t.Fatalf("sandbox cpu.weight after startup boost = %q, want \"1000\"", got)
+	if got := cpuWeight(t, f.leaf); got != "10000" {
+		t.Fatalf("sandbox cpu.weight after startup boost = %q, want \"10000\"", got)
 	}
 	s.setSandboxCPUWeight(context.Background(), testActorUID, cgroup.DefaultCPUWeight)
 	if got := cpuWeight(t, f.leaf); got != "100" {
@@ -334,8 +334,8 @@ func TestCheckpointIsolated(t *testing.T) {
 				if got := mustRead(t, filepath.Join(ckptDir, "cgroup.procs")); got != "101" {
 					t.Errorf("checkpoint cgroup.procs during checkpoint = %q, want 101", got)
 				}
-				if got := cpuWeight(t, f.leaf); got != "1000" {
-					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 1000", got)
+				if got := cpuWeight(t, f.leaf); got != "10000" {
+					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 10000", got)
 				}
 				return nil
 			},
@@ -370,8 +370,8 @@ func TestCheckpointIsolated(t *testing.T) {
 				if _, err := os.Stat(ckptDir); !os.IsNotExist(err) {
 					t.Errorf("checkpoint cgroup should not be created without a sandbox pid: %v", err)
 				}
-				if got := cpuWeight(t, f.leaf); got != "1000" {
-					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 1000", got)
+				if got := cpuWeight(t, f.leaf); got != "10000" {
+					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 10000", got)
 				}
 				return nil
 			},
@@ -396,8 +396,8 @@ func TestCheckpointIsolated(t *testing.T) {
 			context.Background(),
 			f.root, testActorUID, 0, 0, f.actorDirs, nil, nil,
 			func(context.Context) error {
-				if got := cpuWeight(t, f.leaf); got != "1000" {
-					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 1000", got)
+				if got := cpuWeight(t, f.leaf); got != "10000" {
+					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 10000", got)
 				}
 				return errors.New("checkpoint boom")
 			},
@@ -424,8 +424,8 @@ func TestCheckpointIsolated(t *testing.T) {
 			context.Background(),
 			f.root, testActorUID, 0, 0, f.actorDirs, nil, nil,
 			func(context.Context) error {
-				if got := cpuWeight(t, f.leaf); got != "1000" {
-					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 1000", got)
+				if got := cpuWeight(t, f.leaf); got != "10000" {
+					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 10000", got)
 				}
 				return nil
 			},
@@ -450,8 +450,8 @@ func TestCheckpointIsolated(t *testing.T) {
 			context.Background(),
 			f.root, testActorUID, 0, 0, f.actorDirs, nil, nil,
 			func(context.Context) error {
-				if got := cpuWeight(t, f.leaf); got != "1000" {
-					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 1000", got)
+				if got := cpuWeight(t, f.leaf); got != "10000" {
+					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 10000", got)
 				}
 				return errors.New("checkpoint boom")
 			},
@@ -547,8 +547,8 @@ func TestCheckpointIsolated(t *testing.T) {
 			context.Background(),
 			f.root, testActorUID, 0, 0, f.actorDirs, nil, nil,
 			func(context.Context) error {
-				if got := cpuWeight(t, f.leaf); got != "1000" {
-					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 1000", got)
+				if got := cpuWeight(t, f.leaf); got != "10000" {
+					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 10000", got)
 				}
 				return nil
 			},
@@ -636,8 +636,8 @@ func TestCheckpointIsolatedLiftsMemoryHigh(t *testing.T) {
 					if got := memoryHigh(t, f.leaf); got != tc.wantHigh {
 						t.Errorf("sandbox leaf memory.high during checkpoint = %q, want %q", got, tc.wantHigh)
 					}
-					if got := cpuWeight(t, f.leaf); got != "1000" {
-						t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 1000", got)
+					if got := cpuWeight(t, f.leaf); got != "10000" {
+						t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 10000", got)
 					}
 					// Emulate the snapshot's page cache.
 					leafMemory(t, f, 1048576000, 1153433600)
@@ -670,8 +670,8 @@ func TestCheckpointIsolatedLiftsMemoryHigh(t *testing.T) {
 			if got := memoryHigh(t, f.leaf); got != tc.wantHigh {
 				t.Errorf("sandbox leaf memory.high after terminate = %q, want %q: written again", got, tc.wantHigh)
 			}
-			if got := cpuWeight(t, f.leaf); got != "1000" {
-				t.Errorf("sandbox leaf cpu.weight after terminate = %q, want 1000: written again", got)
+			if got := cpuWeight(t, f.leaf); got != "10000" {
+				t.Errorf("sandbox leaf cpu.weight after terminate = %q, want 10000: written again", got)
 			}
 			if got, err := hosted.leaf.read(f.leaf, cgroupstats.Read); err != nil || got.MemoryCurrentBytes != 1048576000 {
 				t.Errorf("sandbox leaf usage after terminate = current %d, err %v, want current 1048576000: still frozen", got.MemoryCurrentBytes, err)
@@ -690,8 +690,8 @@ func TestCheckpointIsolatedLiftsMemoryHigh(t *testing.T) {
 				if _, err := os.Stat(ckptDir); !os.IsNotExist(err) {
 					t.Errorf("checkpoint cgroup created: stat err = %v", err)
 				}
-				if got := cpuWeight(t, f.leaf); got != "1000" {
-					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 1000", got)
+				if got := cpuWeight(t, f.leaf); got != "10000" {
+					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 10000", got)
 				}
 				return nil
 			},
@@ -710,8 +710,8 @@ func TestCheckpointIsolatedLiftsMemoryHigh(t *testing.T) {
 			context.Background(),
 			f.root, testActorUID, 0, 0, f.actorDirs, liftableActor(t, f), nil,
 			func(context.Context) error {
-				if got := cpuWeight(t, f.leaf); got != "1000" {
-					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 1000", got)
+				if got := cpuWeight(t, f.leaf); got != "10000" {
+					t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 10000", got)
 				}
 				mustWrite(t, snapshot, "complete")
 				return nil
@@ -759,8 +759,8 @@ func TestCheckpointIsolatedLiftsMemoryHigh(t *testing.T) {
 					if got := memoryHigh(t, f.leaf); got != "max" {
 						t.Errorf("sandbox leaf memory.high while the sandbox saves = %q, want max", got)
 					}
-					if got := cpuWeight(t, f.leaf); got != "1000" {
-						t.Errorf("sandbox leaf cpu.weight while the sandbox saves = %q, want 1000", got)
+					if got := cpuWeight(t, f.leaf); got != "10000" {
+						t.Errorf("sandbox leaf cpu.weight while the sandbox saves = %q, want 10000", got)
 					}
 					if got := mustRead(t, snapshot); got != "partial" {
 						t.Errorf("snapshot file while the sandbox saves = %q, want it untouched", got)
@@ -768,8 +768,8 @@ func TestCheckpointIsolatedLiftsMemoryHigh(t *testing.T) {
 					return tc.exits
 				},
 				func(context.Context) error {
-					if got := cpuWeight(t, f.leaf); got != "1000" {
-						t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 1000", got)
+					if got := cpuWeight(t, f.leaf); got != "10000" {
+						t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 10000", got)
 					}
 					// Emulate a partial snapshot, its page cache reclaimed since.
 					mustWrite(t, snapshot, "partial")
@@ -799,7 +799,7 @@ func TestCheckpointIsolatedLiftsMemoryHigh(t *testing.T) {
 			// reading thawed.
 			wantHigh, wantWeight, wantCurrent := "805306368", "100", uint64(419430400)
 			if tc.exits {
-				wantHigh, wantWeight, wantCurrent = "max", "1000", 524288000
+				wantHigh, wantWeight, wantCurrent = "max", "10000", 524288000
 			}
 			if got := memoryHigh(t, f.leaf); got != wantHigh {
 				t.Errorf("sandbox leaf memory.high after failed checkpoint = %q, want %q", got, wantHigh)
@@ -858,8 +858,8 @@ func TestCheckpointIsolatedLiftsMemoryHigh(t *testing.T) {
 					if got := mustRead(t, filepath.Join(ckptDir, "cgroup.procs")); got != "101" {
 						t.Errorf("checkpoint cgroup.procs during checkpoint = %q, want 101", got)
 					}
-					if got := cpuWeight(t, f.leaf); got != "1000" {
-						t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 1000", got)
+					if got := cpuWeight(t, f.leaf); got != "10000" {
+						t.Errorf("sandbox leaf cpu.weight during checkpoint = %q, want 10000", got)
 					}
 					if hosted != nil {
 						leafMemory(t, f, 419430400, 629145600)

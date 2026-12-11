@@ -536,7 +536,8 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	}()
 	tPrep := time.Now()
 
-	leaf, err := openRestoreActorLeaf(actorUID, sizing.EffectiveContainerMilliCPU(p.size.MilliCPU), s.leafMemoryHigh(p.size.MemoryBytes))
+	steadyMilliCPU := sizing.EffectiveContainerMilliCPU(p.size.MilliCPU)
+	leaf, err := openRestoreActorLeaf(actorUID, 0, s.leafMemoryHigh(p.size.MemoryBytes))
 	if err != nil {
 		return err
 	}
@@ -805,8 +806,9 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	}
 
 	// Block until every wakeup-probe-enabled container reports 200. Keep the
-	// actor leaf at TransitionCPUWeight until ingress is active so steady-state
-	// neighbors cannot starve the resuming guest during its readiness check.
+	// actor leaf at TransitionCPUWeight with unlimited cpu.max until ingress is
+	// active so steady-state neighbors cannot starve or throttle the resuming
+	// guest during its readiness check.
 	if err := wakeupprobe.WaitAllFast(ctx, containers, actornet.ActorVethIP, wakeupprobe.DialFunc(s.sandboxDialer(actorUID))); err != nil {
 		return fmt.Errorf("while waiting for container wakeup probe: %w", err)
 	}
@@ -867,7 +869,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	if err := s.tunnel.ActivateIngress(p.attribution(), s.sandboxDialer(p.actorUID)); err != nil {
 		return err
 	}
-	s.lowerActorWeightToSteady(ctx, leaf)
+	s.lowerActorToSteady(ctx, leaf, steadyMilliCPU)
 	ra.memory.Resume(uint64(s.leafMemoryHigh(p.size.MemoryBytes)))
 	s.setRunningVM(actorUID, ra)
 	go s.watchVM(p.attribution(), p.actorDirs, ra)

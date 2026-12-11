@@ -155,17 +155,13 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 		chSocket = ra.apiSocket
 	}
 	client := ch.NewClient(chSocket)
-	// Raise before WaitReady and Pause: Cloud Hypervisor's RPC handler shares
-	// the actor leaf and starves at steady weight while concurrent transitions
-	// hold TransitionCPUWeight.
-	s.raiseActorWeightForTransition(ctx, actorUID)
-	restoreWeight := true
+	// Raise weight and lift cpu.max before WaitReady and Pause: Cloud
+	// Hypervisor's RPC handler shares the actor leaf and starves or throttles
+	// at steady limits while concurrent transitions hold TransitionCPUWeight.
+	restoreSteadyCPU := s.raiseActorForTransition(ctx, actorUID)
 	defer func() {
-		if restoreWeight {
-			if werr := cgroup.SetActorLeafCPUWeight(actorUID, cgroup.DefaultCPUWeight); werr != nil {
-				slog.WarnContext(context.WithoutCancel(ctx), "Could not restore steady cpu.weight on actor cgroup",
-					slog.String("actorUID", actorUID), slog.Any("err", werr))
-			}
+		if restoreSteadyCPU != nil {
+			restoreSteadyCPU()
 		}
 	}()
 	// Reach the VMM before deactivating the actor's networking, so a failed
@@ -272,9 +268,9 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 
 	// Tear down: the actor returns to "available". Best-effort; the snapshot is
 	// already on disk for atelet to ship. Teardown removes the leaf, so there is
-	// no memory.high, memory watch, or cpu.weight to put back.
+	// no memory.high, memory watch, cpu.max, or cpu.weight to put back.
 	snapshotRelease = nil
-	restoreWeight = false
+	restoreSteadyCPU = nil
 	tTeardown := time.Now()
 	if err := s.terminateWorkload(ctx, attribution, actorDirs); err != nil {
 		slog.WarnContext(ctx, "failed to terminate workload after checkpoint",
@@ -658,7 +654,7 @@ func (s *AteWorkerService) teardownActor(ctx context.Context, id string, actorDi
 	if ra != nil {
 		ra.stopping.Store(true)
 	}
-	s.raiseActorWeightForTransition(ctx, id)
+	_ = s.raiseActorForTransition(ctx, id)
 
 	var errs []error
 	if ra != nil {

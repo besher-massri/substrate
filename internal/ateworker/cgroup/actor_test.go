@@ -77,8 +77,8 @@ func TestLimitLeaf(t *testing.T) {
 		if got := readCgroupValue(t, filepath.Join(dir, "memory.high")); got != tc.wantHigh {
 			t.Errorf("limitLeaf(%d, %d): memory.high = %q, want %q", tc.milli, tc.high, got, tc.wantHigh)
 		}
-		if got := readCgroupValue(t, filepath.Join(dir, "cpu.weight")); got != "1000" {
-			t.Errorf("limitLeaf(%d, %d): cpu.weight = %q, want %q", tc.milli, tc.high, got, "1000")
+		if got := readCgroupValue(t, filepath.Join(dir, "cpu.weight")); got != "10000" {
+			t.Errorf("limitLeaf(%d, %d): cpu.weight = %q, want %q", tc.milli, tc.high, got, "10000")
 		}
 	}
 }
@@ -255,13 +255,13 @@ func TestActorLeafSetCPUWeight(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Steady (100), transition (1000), and worker max (10000) priority tiers.
+	// Steady (100) and transition/worker max (10000) priority tiers.
 	for _, tc := range []struct {
 		w    int
 		want string
 	}{
-		{TransitionCPUWeight, "1000"},
 		{DefaultCPUWeight, "100"},
+		{TransitionCPUWeight, "10000"},
 		{MaxCPUWeight, "10000"},
 		{DefaultCPUWeight, "100"},
 	} {
@@ -283,10 +283,10 @@ func TestActorLeafSetCPUWeight(t *testing.T) {
 	// SetActorLeafCPUWeightUnder updates the leaf by name without an open handle
 	// (used on checkpoint/teardown to raise a running actor's weight).
 	if err := SetActorLeafCPUWeightUnder(root, "uid-a", TransitionCPUWeight); err != nil {
-		t.Fatalf("SetActorLeafCPUWeightUnder(1000): %v", err)
+		t.Fatalf("SetActorLeafCPUWeightUnder(%d): %v", TransitionCPUWeight, err)
 	}
-	if got := readCgroupValue(t, weightPath); got != "1000" {
-		t.Errorf("after SetActorLeafCPUWeightUnder(1000), cpu.weight = %q, want \"1000\"", got)
+	if got := readCgroupValue(t, weightPath); got != "10000" {
+		t.Errorf("after SetActorLeafCPUWeightUnder(%d), cpu.weight = %q, want \"10000\"", TransitionCPUWeight, got)
 	}
 	// Missing leaf is a no-op.
 	if err := SetActorLeafCPUWeightUnder(root, "no-such-actor", TransitionCPUWeight); err != nil {
@@ -304,6 +304,87 @@ func TestActorLeafSetCPUWeight(t *testing.T) {
 	if err := leaf.SetCPUWeight(500); err != nil {
 		t.Errorf("SetCPUWeight without cpu.weight: %v", err)
 	}
+}
+
+func TestActorLeafSetAndLiftCPUMax(t *testing.T) {
+	root := t.TempDir()
+	leaf, err := openActorLeaf(root, "uid-a", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leaf.Close()
+
+	maxPath := filepath.Join(root, "uid-a", "cpu.max")
+	if err := os.WriteFile(maxPath, []byte("max 100000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		milli int64
+		want  string
+	}{
+		{0, "max 100000"},
+		{1000, "100000 100000"},
+		{250, "25000 100000"},
+		{-100, "max 100000"},
+	} {
+		if err := leaf.SetCPUMax(tc.milli); err != nil {
+			t.Fatalf("SetCPUMax(%d): %v", tc.milli, err)
+		}
+		if got := readCgroupValue(t, maxPath); got != tc.want {
+			t.Errorf("after SetCPUMax(%d), cpu.max = %q, want %q", tc.milli, got, tc.want)
+		}
+	}
+
+	if err := SetActorLeafCPUMaxUnder(root, "uid-a", 500); err != nil {
+		t.Fatalf("SetActorLeafCPUMaxUnder(500): %v", err)
+	}
+	if got := readCgroupValue(t, maxPath); got != "50000 100000" {
+		t.Errorf("cpu.max = %q, want \"50000 100000\"", got)
+	}
+	if err := SetActorLeafCPUMaxUnder(root, "no-such-actor", 500); err != nil {
+		t.Errorf("SetActorLeafCPUMaxUnder on missing leaf: %v", err)
+	}
+	if err := SetActorLeafCPUMaxUnder(root, "../escape", 500); err == nil {
+		t.Error("SetActorLeafCPUMaxUnder(../escape) succeeded, want an error")
+	}
+
+	// LiftActorLeafCPUMaxUnder clears the cap and restores the exact prior value.
+	if err := os.WriteFile(maxPath, []byte("50000 100000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	restore, err := LiftActorLeafCPUMaxUnder(root, "uid-a")
+	if err != nil {
+		t.Fatalf("LiftActorLeafCPUMaxUnder: %v", err)
+	}
+	if got := readCgroupValue(t, maxPath); got != "max 100000" {
+		t.Errorf("cpu.max while lifted = %q, want \"max 100000\"", got)
+	}
+	restore()
+	if got := readCgroupValue(t, maxPath); got != "50000 100000" {
+		t.Errorf("cpu.max after restore = %q, want \"50000 100000\"", got)
+	}
+
+	// Missing leaf or missing cpu.max returns a safe no-op restore.
+	noop, err := LiftActorLeafCPUMaxUnder(root, "no-such-actor")
+	if err != nil {
+		t.Errorf("LiftActorLeafCPUMaxUnder on missing leaf: %v", err)
+	}
+	noop()
+	if _, err := LiftActorLeafCPUMaxUnder(root, "../escape"); err == nil {
+		t.Error("LiftActorLeafCPUMaxUnder(../escape) succeeded, want an error")
+	}
+	if err := os.Remove(maxPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := leaf.SetCPUMax(500); err != nil {
+		t.Errorf("SetCPUMax without cpu.max: %v", err)
+	}
+	noop, err = LiftActorLeafCPUMaxUnder(root, "uid-a")
+	if err != nil {
+		t.Errorf("LiftActorLeafCPUMaxUnder without cpu.max: %v", err)
+	}
+	noop()
 }
 
 func BenchmarkActorLeafCPUWeightTransition(b *testing.B) {

@@ -37,13 +37,13 @@ const (
 	cpuMinQuotaUS = 1000
 
 	// MinCPUWeight, DefaultCPUWeight, TransitionCPUWeight, and MaxCPUWeight
-	// define the cgroup v2 cpu.weight bounds and three 10x priority tiers:
-	// the worker leaf uses MaxCPUWeight (10000), transitioning actor leaves
-	// (boot, restore, checkpoint, teardown) use TransitionCPUWeight (1000),
-	// and steady-state actor leaves use DefaultCPUWeight (100).
+	// define the cgroup v2 cpu.weight bounds and priority tiers:
+	// the worker leaf and transitioning actor leaves (boot, restore,
+	// checkpoint, teardown) use MaxCPUWeight (10000) for a 100:1 share over
+	// steady-state actor leaves at DefaultCPUWeight (100).
 	MinCPUWeight        = 1
 	DefaultCPUWeight    = 100
-	TransitionCPUWeight = 1000
+	TransitionCPUWeight = MaxCPUWeight
 	MaxCPUWeight        = 10000
 )
 
@@ -101,8 +101,8 @@ func openActorLeaf(root, actorUID string, milliCPU, memoryHigh int64) (*ActorLea
 // startup.
 func limitLeaf(path string, milliCPU, memoryHigh int64) error {
 	// A node that did not delegate the cpu controller has no cpu.max to write.
-	if err := writeExisting(filepath.Join(path, "cpu.max"), cpuMax(milliCPU)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("while limiting cgroup %q: %w", path, err)
+	if err := setCPUMax(path, milliCPU); err != nil {
+		return err
 	}
 	high := "max"
 	if memoryHigh > 0 {
@@ -245,6 +245,74 @@ var memoryUnreclaimableStats = slices.Concat(memoryUsedStats, []string{"file_dir
 
 func parseBytes(raw []byte) (int64, error) {
 	return strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+}
+
+// SetCPUMax sets the leaf's cgroup v2 cpu.max quota in millicores. Values <= 0
+// remove the quota cap ("max 100000"). A node without the cpu controller is a
+// no-op.
+func (l *ActorLeaf) SetCPUMax(milliCPU int64) error {
+	return setCPUMax(l.dir.Name(), milliCPU)
+}
+
+// SetActorLeafCPUMax sets cpu.max on the named actor leaf under Root, without
+// opening it. Values <= 0 remove the quota cap ("max 100000"). A missing leaf
+// or missing cpu.max is a no-op.
+func SetActorLeafCPUMax(actorUID string, milliCPU int64) error {
+	return SetActorLeafCPUMaxUnder(Root, actorUID, milliCPU)
+}
+
+// SetActorLeafCPUMaxUnder is SetActorLeafCPUMax for a leaf under root.
+func SetActorLeafCPUMaxUnder(root, name string, milliCPU int64) error {
+	path, err := actorLeafPath(root, name)
+	if err != nil {
+		return err
+	}
+	return setCPUMax(path, milliCPU)
+}
+
+// LiftActorLeafCPUMax removes the cpu.max quota cap on the named actor leaf
+// under Root and returns a func that puts back the previous cpu.max value. A
+// missing leaf or missing cpu.max returns a no-op func and nil error.
+func LiftActorLeafCPUMax(actorUID string) (func(), error) {
+	return LiftActorLeafCPUMaxUnder(Root, actorUID)
+}
+
+// LiftActorLeafCPUMaxUnder is LiftActorLeafCPUMax for a leaf under root.
+func LiftActorLeafCPUMaxUnder(root, name string) (func(), error) {
+	path, err := actorLeafPath(root, name)
+	if err != nil {
+		return nil, err
+	}
+	maxPath := filepath.Join(path, "cpu.max")
+	previous, err := os.ReadFile(maxPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return func() {}, nil
+		}
+		return nil, fmt.Errorf("while reading cpu.max on %q: %w", path, err)
+	}
+	if err := writeExisting(maxPath, cpuMax(0)); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return func() {}, nil
+		}
+		return nil, fmt.Errorf("while lifting cpu.max on %q: %w", path, err)
+	}
+	prev, _, _ := strings.Cut(string(previous), "\n")
+	prev = strings.TrimSpace(prev)
+	return func() {
+		// The leaf may already be gone, and its limit with it.
+		_ = writeExisting(maxPath, prev)
+	}, nil
+}
+
+// setCPUMax writes cpuMax(milliCPU) to the cpu.max interface file in cgroupDir
+// when the cpu controller is present.
+func setCPUMax(cgroupDir string, milliCPU int64) error {
+	path := filepath.Join(cgroupDir, "cpu.max")
+	if err := writeExisting(path, cpuMax(milliCPU)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("while setting cpu.max on %q: %w", cgroupDir, err)
+	}
+	return nil
 }
 
 // SetCPUWeight sets the leaf's cgroup v2 cpu.weight (1 to 10000, default 100),
