@@ -117,6 +117,61 @@ func TestVirtiofsdArgs(t *testing.T) {
 	}
 }
 
+func TestMergedRootfsOverlayOptions(t *testing.T) {
+	got := mergedRootfsOverlayOptions("/bundle/rootfs", "/upper/app/fs", "/upper/app/work")
+	gotFields := strings.Split(got, ",")
+	wantFields := []string{
+		"lowerdir=/bundle/rootfs",
+		"upperdir=/upper/app/fs",
+		"workdir=/upper/app/work",
+		"metacopy=off",
+		"index=off",
+		"xino=off",
+		"volatile",
+	}
+	if !slices.Equal(gotFields, wantFields) {
+		t.Errorf("mergedRootfsOverlayOptions = %q, want %q", got, strings.Join(wantFields, ","))
+	}
+}
+
+func TestMergedRootfsOverlayMount(t *testing.T) {
+	roottest.Require(t, "overlay mount/unmount")
+	dir := t.TempDir()
+	lower := filepath.Join(dir, "lower")
+	upperBase := filepath.Join(dir, "upper-base")
+	dst := filepath.Join(dir, "merged")
+	for _, d := range []string{lower, upperBase, dst} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(lower, "base.txt"), []byte("from-lower"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	upper, work, err := MkdirUpperWorkDirs(upperBase, "app")
+	if err != nil {
+		t.Fatalf("MkdirUpperWorkDirs: %v", err)
+	}
+	opts := mergedRootfsOverlayOptions(lower, upper, work)
+	if err := unix.Mount("overlay", dst, "overlay", unix.MS_NOSUID|unix.MS_NODEV, opts); err != nil {
+		t.Fatalf("Mount(overlay, %q, opts=%q): %v", dst, opts, err)
+	}
+	t.Cleanup(func() { Unmount(dst) })
+
+	if got, err := os.ReadFile(filepath.Join(dst, "base.txt")); err != nil || string(got) != "from-lower" {
+		t.Fatalf("ReadFile(base.txt) = %q, %v; want %q", got, err, "from-lower")
+	}
+	if err := os.WriteFile(filepath.Join(dst, "upper.txt"), []byte("written"), 0o644); err != nil {
+		t.Fatalf("WriteFile(upper.txt): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(upper, "upper.txt")); err != nil {
+		t.Errorf("write did not land in upper: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(lower, "upper.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("write leaked into lower: err = %v, want ErrNotExist", err)
+	}
+}
+
 func TestUnmount_NonExistent(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "nonexistent")
 	// Unmount must handle non-existent destinations cleanly without panicking.

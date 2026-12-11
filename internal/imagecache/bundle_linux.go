@@ -188,16 +188,8 @@ func mountOverlay(mountpoint string, lowers []string, upper, work string) error 
 		}
 		return nil
 	}
-	for _, lower := range lowers {
-		if err := set("lowerdir+", lower); err != nil {
-			return err
-		}
-	}
-	if upper != "" {
-		if err := set("upperdir", upper); err != nil {
-			return err
-		}
-		if err := set("workdir", work); err != nil {
+	for _, opt := range overlayStringOptions(lowers, upper, work) {
+		if err := set(opt[0], opt[1]); err != nil {
 			return err
 		}
 	}
@@ -237,6 +229,26 @@ func lowerdirAppendHint(err error) string {
 		return ""
 	}
 	return fmt.Sprintf(" (overlayfs lowerdir+ needs Linux 6.7+ or 6.6.23+; this node runs %s)", unix.ByteSliceToString(uts.Release[:]))
+}
+
+// overlayStringOptions returns the ordered fsconfig(2) string options for
+// mountOverlay. Writable mounts set xino=off because workers lack
+// CAP_DAC_READ_SEARCH: under xino=auto, ovl_can_decode_fh fails and logs a
+// KERN_WARNING fallback on every mount, serializing concurrent mounts under
+// console_lock when a serial console is attached.
+func overlayStringOptions(lowers []string, upper, work string) [][2]string {
+	opts := make([][2]string, 0, len(lowers)+3)
+	for _, lower := range lowers {
+		opts = append(opts, [2]string{"lowerdir+", lower})
+	}
+	if upper != "" {
+		opts = append(opts,
+			[2]string{"upperdir", upper},
+			[2]string{"workdir", work},
+			[2]string{"xino", "off"},
+		)
+	}
+	return opts
 }
 
 // fsContextLog drains the human-readable message log the kernel queues on an

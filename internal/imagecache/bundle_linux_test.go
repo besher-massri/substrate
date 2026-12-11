@@ -244,6 +244,55 @@ func TestLowerdirAppendHint(t *testing.T) {
 	}
 }
 
+// Writable bundle overlays must set xino=off so overlayfs does not log a
+// xino=auto fallback warning when CAP_DAC_READ_SEARCH is absent.
+func TestOverlayStringOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		lowers []string
+		upper  string
+		work   string
+		want   [][2]string
+	}{{
+		name:   "writable multi-layer overlay sets xino=off",
+		lowers: []string{"/l1", "/l2"},
+		upper:  "/upper",
+		work:   "/work",
+		want: [][2]string{
+			{"lowerdir+", "/l1"},
+			{"lowerdir+", "/l2"},
+			{"upperdir", "/upper"},
+			{"workdir", "/work"},
+			{"xino", "off"},
+		},
+	}, {
+		name:   "writable single-layer overlay sets xino=off",
+		lowers: []string{"/l1"},
+		upper:  "/upper",
+		work:   "/work",
+		want: [][2]string{
+			{"lowerdir+", "/l1"},
+			{"upperdir", "/upper"},
+			{"workdir", "/work"},
+			{"xino", "off"},
+		},
+	}, {
+		name:   "read-only overlay omits upper options",
+		lowers: []string{"/l1", "/l2"},
+		want: [][2]string{
+			{"lowerdir+", "/l1"},
+			{"lowerdir+", "/l2"},
+		},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := overlayStringOptions(tc.lowers, tc.upper, tc.work)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("overlayStringOptions(%v, %q, %q) = %v, want %v", tc.lowers, tc.upper, tc.work, got, tc.want)
+			}
+		})
+	}
+}
+
 // Full overlay mount + mountutil.UnmountAllUnder round trip; needs CAP_SYS_ADMIN.
 func TestSetupBundleRootfs_MountAndUnmount(t *testing.T) {
 	roottest.Require(t, "mount/unmount")
