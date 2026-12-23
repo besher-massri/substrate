@@ -173,3 +173,26 @@ func TestManagerRemoveActorFilesExceptStateKeepsStateAndSyncDeletesSandboxAssets
 	assertEmptyDir(t, ateletpath.ActorsTrashDir())
 	assertEmptyDir(t, ateletpath.SnapshotsTrashDir())
 }
+
+func TestManagerRemoveActorFilesExceptStateTwoCharUIDPreservesShardSiblings(t *testing.T) {
+	useTempNodeDirs(t)
+	const (
+		shortUID   = "ab"
+		siblingUID = "ab-sibling-1"
+	)
+
+	shortSnap := filepath.Join(ateletpath.LocalSnapshotDir(shortUID, "snap-short"), "pages.img")
+	siblingSnap := filepath.Join(ateletpath.LocalSnapshotDir(siblingUID, "snap-sib"), "pages.img")
+	writeFile(t, shortSnap, "short")
+	writeFile(t, siblingSnap, "sibling")
+
+	if err := New(nil).RemoveActorFilesExceptState(t.Context(), shortUID); err != nil {
+		t.Fatalf("RemoveActorFilesExceptState(%q): %v", shortUID, err)
+	}
+	if _, err := os.Stat(ateletpath.ActorSnapshotPath(shortUID)); !os.IsNotExist(err) {
+		t.Fatalf("short UID snapshot dir still exists: %v", err)
+	}
+	if got, err := os.ReadFile(siblingSnap); err != nil || string(got) != "sibling" {
+		t.Fatalf("sibling snapshot %s = (%q, %v), want (sibling, nil)", siblingSnap, got, err)
+	}
+}

@@ -991,6 +991,10 @@ class ServerTelemetryTest(unittest.TestCase):
         self.assertNotIn("[1m]", q)
         nq = server_telemetry._node_psi_query("memory")
         self.assertIn("[2m]", nq)
+        for name, query in server_telemetry.NODE_SYSTEM_QUERIES.items():
+            with self.subTest(query=name):
+                self.assertIn("[2m]", query)
+                self.assertNotIn("[1m]", query)
 
     @mock.patch("server_telemetry.query_prometheus_range")
     @mock.patch("server_telemetry.query_prometheus_instant")

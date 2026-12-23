@@ -158,9 +158,14 @@ func (m *Manager) RemoveActorFilesExceptState(ctx context.Context, actorUID stri
 	} else if err := os.RemoveAll(snapshotPath); err != nil {
 		return fmt.Errorf("while deleting actor snapshot dir: %w", err)
 	}
-	if legacy := ateletpath.LegacyActorSnapshotPath(actorUID); legacy != ateletpath.ActorSnapshotPath(actorUID) {
-		if err := os.RemoveAll(legacy); err != nil {
-			return fmt.Errorf("while deleting legacy actor snapshot dir: %w", err)
+	// Only remove legacy flat <SnapshotsDir>/<actorUID> paths when actorUID is
+	// longer than the 2-char shard prefix, so a 2-char UID never deletes the
+	// entire shard bucket shared with sibling actors.
+	if len(actorUID) > 2 {
+		if legacy := ateletpath.LegacyActorSnapshotPath(actorUID); legacy != snapshotPath {
+			if err := os.RemoveAll(legacy); err != nil {
+				return fmt.Errorf("while deleting legacy actor snapshot dir: %w", err)
+			}
 		}
 	}
 	actorDir := ateletpath.ActorPath(actorUID)

@@ -725,11 +725,11 @@ NIC_PATTERN = "eth.*|en[opsx].*"
 _NODE_NICS = f'container="node",interface=~"{NIC_PATTERN}"'
 NODE_SYSTEM_QUERIES = {
     "net_rx_mb_s": (
-        f"sum by (instance) (rate(container_network_receive_bytes_total{{{_NODE_NICS}}}[1m]))"
+        f"sum by (instance) (rate(container_network_receive_bytes_total{{{_NODE_NICS}}}[2m]))"
         " / 2^20"
     ),
     "net_tx_mb_s": (
-        f"sum by (instance) (rate(container_network_transmit_bytes_total{{{_NODE_NICS}}}[1m]))"
+        f"sum by (instance) (rate(container_network_transmit_bytes_total{{{_NODE_NICS}}}[2m]))"
         " / 2^20"
     ),
 }

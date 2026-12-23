@@ -236,6 +236,7 @@ func (t *Tracker) evictUnderMemoryPressureOnce() int {
 		a := t.findLocked(cand.actorUID)
 		if isEligibleForPressureEviction(a, now) && a.LatestLocal.uuid() == cand.snapUUID {
 			a.DetachAt = now
+			t.addLocked(a)
 			t.saveLocked(a)
 			t.requeueLocked(a)
 			freedBytes += snapBytes
