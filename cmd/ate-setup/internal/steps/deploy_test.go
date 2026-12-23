@@ -966,6 +966,17 @@ func TestApplyWorkloadScaleOverrides(t *testing.T) {
 	if envoyReqs["cpu"] == "4" || envoyReqs["memory"] == "4Gi" {
 		t.Errorf("size100 envoy sidecar requests = %v, want sidecar left at manifest defaults", envoyReqs)
 	}
+	routerContainers, _, _ := unstructured.NestedSlice(routerDep.Object, "spec", "template", "spec", "containers")
+	var envoyCmd []string
+	for _, raw := range routerContainers {
+		c, ok := raw.(map[string]any)
+		if ok && c["name"] == "envoy" {
+			envoyCmd, _, _ = unstructured.NestedStringSlice(c, "command")
+		}
+	}
+	if !slices.Contains(envoyCmd, "--concurrency") || !slices.Contains(envoyCmd, "4") {
+		t.Errorf("size100 envoy command = %v, want --concurrency 4", envoyCmd)
+	}
 
 	ateletDS := findObject(objs, "DaemonSet", "atelet")
 	ateletSpec, _, _ := unstructured.NestedMap(ateletDS.Object, "spec", "template", "spec")

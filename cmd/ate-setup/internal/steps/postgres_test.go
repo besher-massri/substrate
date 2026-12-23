@@ -132,33 +132,86 @@ func TestApplyPostgresSize10Overrides(t *testing.T) {
 
 func TestApplyPostgresSize100Overrides(t *testing.T) {
 	cfg := &config.Config{Root: repoRoot(t), ClusterSize: config.ClusterSizeSize100}
-	objs, err := (&Env{Cfg: cfg}).postgresObjects()
-	if err != nil {
-		t.Fatalf("postgresObjects(size100): %v", err)
-	}
-	cm := findObject(objs, "ConfigMap", "postgres-config")
-	data, _, _ := unstructured.NestedStringMap(cm.Object, "data")
-	for _, want := range []string{
-		"shared_buffers = 35GB",
-		"max_connections = 2000",
-		"max_wal_size = 32GB",
-		"ssl = on",
-	} {
-		if !strings.Contains(data["postgresql.conf"], want) {
-			t.Errorf("size100 postgresql.conf lacks %q:\n%s", want, data["postgresql.conf"])
+	t.Run("standard node keeps 140Gi container with WAL and bgwriter tuning", func(t *testing.T) {
+		objs, err := (&Env{Cfg: cfg}).postgresObjects()
+		if err != nil {
+			t.Fatalf("postgresObjects(size100): %v", err)
 		}
-	}
-	ss := findObject(objs, "StatefulSet", "postgres")
-	containers, _, _ := unstructured.NestedSlice(ss.Object, "spec", "template", "spec", "containers")
-	resources, _, _ := unstructured.NestedMap(containers[0].(map[string]any), "resources")
-	requests, _ := resources["requests"].(map[string]any)
-	limits, _ := resources["limits"].(map[string]any)
-	if requests["cpu"] != size10PostgresCPURequest {
-		t.Errorf("requests.cpu = %v, want %s", requests["cpu"], size10PostgresCPURequest)
-	}
-	if requests["memory"] != size10PostgresMemory || limits["memory"] != size10PostgresMemory {
-		t.Errorf("memory request/limit = %v/%v, want %s for both", requests["memory"], limits["memory"], size10PostgresMemory)
-	}
+		cm := findObject(objs, "ConfigMap", "postgres-config")
+		data, _, _ := unstructured.NestedStringMap(cm.Object, "data")
+		for _, want := range []string{
+			"shared_buffers = 35GB",
+			"max_connections = 2000",
+			"max_wal_size = 64GB",
+			"checkpoint_timeout = 60min",
+			"bgwriter_delay = 10ms",
+			"bgwriter_lru_maxpages = 1000",
+			"bgwriter_lru_multiplier = 4.0",
+			"ssl = on",
+		} {
+			if !strings.Contains(data["postgresql.conf"], want) {
+				t.Errorf("size100 postgresql.conf lacks %q:\n%s", want, data["postgresql.conf"])
+			}
+		}
+		ss := findObject(objs, "StatefulSet", "postgres")
+		containers, _, _ := unstructured.NestedSlice(ss.Object, "spec", "template", "spec", "containers")
+		resources, _, _ := unstructured.NestedMap(containers[0].(map[string]any), "resources")
+		requests, _ := resources["requests"].(map[string]any)
+		limits, _ := resources["limits"].(map[string]any)
+		if requests["cpu"] != size10PostgresCPURequest {
+			t.Errorf("requests.cpu = %v, want %s", requests["cpu"], size10PostgresCPURequest)
+		}
+		if requests["memory"] != size10PostgresMemory || limits["memory"] != size10PostgresMemory {
+			t.Errorf("memory request/limit = %v/%v, want %s for both", requests["memory"], limits["memory"], size10PostgresMemory)
+		}
+	})
+
+	t.Run("highmem node scales shared_buffers, WAL, PVC, and container", func(t *testing.T) {
+		objs, err := (&Env{Cfg: cfg}).postgresObjectsWithSizing(true)
+		if err != nil {
+			t.Fatalf("postgresObjectsWithSizing(true): %v", err)
+		}
+		cm := findObject(objs, "ConfigMap", "postgres-config")
+		data, _, _ := unstructured.NestedStringMap(cm.Object, "data")
+		for _, want := range []string{
+			"shared_buffers = 512GB",
+			"effective_cache_size = 800GB",
+			"maintenance_work_mem = 16GB",
+			"max_connections = 2000",
+			"max_wal_size = 192GB",
+			"checkpoint_timeout = 60min",
+			"bgwriter_delay = 10ms",
+			"bgwriter_lru_maxpages = 1000",
+			"bgwriter_lru_multiplier = 4.0",
+			"ssl = on",
+		} {
+			if !strings.Contains(data["postgresql.conf"], want) {
+				t.Errorf("size100 highmem postgresql.conf lacks %q:\n%s", want, data["postgresql.conf"])
+			}
+		}
+		ss := findObject(objs, "StatefulSet", "postgres")
+		containers, _, _ := unstructured.NestedSlice(ss.Object, "spec", "template", "spec", "containers")
+		resources, _, _ := unstructured.NestedMap(containers[0].(map[string]any), "resources")
+		requests, _ := resources["requests"].(map[string]any)
+		limits, _ := resources["limits"].(map[string]any)
+		if requests["cpu"] != size100PostgresCPURequest {
+			t.Errorf("requests.cpu = %v, want %s", requests["cpu"], size100PostgresCPURequest)
+		}
+		if requests["memory"] != size100PostgresMemory || limits["memory"] != size100PostgresMemory {
+			t.Errorf("memory request/limit = %v/%v, want %s for both", requests["memory"], limits["memory"], size100PostgresMemory)
+		}
+		claims, _, _ := unstructured.NestedSlice(ss.Object, "spec", "volumeClaimTemplates")
+		var gotStorage string
+		for _, c := range claims {
+			claim := c.(map[string]any)
+			if name, _, _ := unstructured.NestedString(claim, "metadata", "name"); name == "data" {
+				gotStorage, _, _ = unstructured.NestedString(claim, "spec", "resources", "requests", "storage")
+			}
+		}
+		if gotStorage != size100PostgresStorage {
+			t.Errorf("data PVC storage = %q, want %q", gotStorage, size100PostgresStorage)
+		}
+	})
 }
 
 func TestApplyPostgresSize10OverridesRejectsMissingObjects(t *testing.T) {

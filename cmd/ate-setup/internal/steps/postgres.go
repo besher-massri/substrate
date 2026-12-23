@@ -22,6 +22,7 @@ import (
 	"os"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
@@ -103,8 +104,17 @@ func (e *Env) waitAndSetupBundledPostgres(ctx context.Context) error {
 // shared_buffers under pressure. postgres-size10/postgres-config-patch.yaml
 // is tuned to these numbers, so they move together.
 const (
-	size10PostgresCPURequest = "80"
-	size10PostgresMemory     = "140Gi"
+	size10PostgresCPURequest  = "80"
+	size10PostgresMemory      = "140Gi"
+	size100PostgresCPURequest = "160"
+	size100PostgresMemory     = "1000Gi"
+	size100PostgresStorage    = "1000Gi"
+	// size100HighMemMinCPU and size100HighMemMinMemoryBytes define the minimum
+	// allocatable capacity of a dedicated high-memory PostgreSQL node (such as
+	// c3d-highmem-180) before size100 upsizes PostgreSQL to 512GB shared_buffers
+	// and a 1000Gi container.
+	size100HighMemMinCPU         = 160
+	size100HighMemMinMemoryBytes = 1024 << 30
 )
 
 // postgresPoolSelector selects the nodes of the pool the
@@ -171,7 +181,8 @@ func (e *Env) applyPostgres(ctx context.Context) error {
 	if err := e.requirePostgresPool(ctx); err != nil {
 		return err
 	}
-	objs, err := e.postgresObjects()
+	highMem := e.Cfg.Size100() && postgresNodeFitsHighMem(e.postgresPoolNode(ctx))
+	objs, err := e.postgresObjectsWithSizing(highMem)
 	if err != nil {
 		return err
 	}
@@ -179,14 +190,22 @@ func (e *Env) applyPostgres(ctx context.Context) error {
 }
 
 // postgresObjects renders the bundled PostgreSQL objects with the configured
-// StorageClass and cluster size applied.
+// StorageClass and cluster size applied (assuming a standard PostgreSQL node).
+func (e *Env) postgresObjects() ([]*unstructured.Unstructured, error) {
+	return e.postgresObjectsWithSizing(false)
+}
+
+// postgresObjectsWithSizing renders the bundled PostgreSQL objects with the
+// configured StorageClass and cluster size applied. When highMem is true under
+// size100, PostgreSQL is tuned for a dedicated high-memory node (>= 160 vCPUs,
+// >= 1 TiB RAM).
 //
 // The changes are made to the rendered objects rather than patched onto the
 // cluster after a base apply: one apply means one rollout, and the pod the
 // rollout wait sees is the resized one. It also means a later server-side
 // apply of the same objects cannot half-revert them, which a post-apply patch
 // under a different field manager would be exposed to.
-func (e *Env) postgresObjects() ([]*unstructured.Unstructured, error) {
+func (e *Env) postgresObjectsWithSizing(highMem bool) ([]*unstructured.Unstructured, error) {
 	manifest, err := e.render(e.postgresManifestPath())
 	if err != nil {
 		return nil, err
@@ -212,7 +231,7 @@ func (e *Env) postgresObjects() ([]*unstructured.Unstructured, error) {
 		}
 		if e.Cfg.Size100() {
 			log.Step("apply_postgres_size100_overrides")
-			if err := applyPostgresSize100Overrides(objs); err != nil {
+			if err := applyPostgresSize100Overrides(objs, highMem); err != nil {
 				return nil, err
 			}
 		}
@@ -273,6 +292,36 @@ func (e *Env) requirePostgresPool(ctx context.Context) error {
 			"(see docs/architecture.md#system-infra-isolation)", postgresPoolSelector, postgresPoolSelector)
 	}
 	return nil
+}
+
+// postgresPoolNode returns one node matching postgresPoolSelector, or nil when
+// the client is unavailable or no matching node exists.
+func (e *Env) postgresPoolNode(ctx context.Context) *corev1.Node {
+	if e.Kube == nil || e.Kube.Typed == nil {
+		return nil
+	}
+	nodes, err := e.Kube.Typed.CoreV1().Nodes().List(ctx, metav1.ListOptions{
+		LabelSelector: postgresPoolSelector,
+		Limit:         1,
+	})
+	if err != nil || len(nodes.Items) == 0 {
+		return nil
+	}
+	return &nodes.Items[0]
+}
+
+// postgresNodeFitsHighMem reports whether node has enough allocatable CPU and
+// memory to host the size100 high-memory PostgreSQL configuration (512GB
+// shared_buffers, 1000Gi memory request/limit, 160 vCPU request).
+func postgresNodeFitsHighMem(node *corev1.Node) bool {
+	if node == nil {
+		return false
+	}
+	cpu := node.Status.Allocatable.Cpu()
+	mem := node.Status.Allocatable.Memory()
+	return cpu != nil && mem != nil &&
+		cpu.Value() >= size100HighMemMinCPU &&
+		mem.Value() >= size100HighMemMinMemoryBytes
 }
 
 // applyPostgresSize10Overrides resizes the bundled PostgreSQL objects in place
@@ -365,24 +414,97 @@ func setPostgresConfParam(conf, key, value string) string {
 	return strings.Join(lines, "\n")
 }
 
-// applyPostgresSize100Overrides raises max_connections to 2000 and
-// max_wal_size to 32GB on configmap/postgres-config for the size100
-// multi-replica control-plane profile while keeping shared_buffers = 35GB
-// and all other size10 PostgreSQL settings intact.
-func applyPostgresSize100Overrides(objs []*unstructured.Unstructured) error {
+// applyPostgresSize100Overrides tunes PostgreSQL for the size100 multi-replica
+// control-plane profile. On standard nodes it raises max_connections to 2000,
+// max_wal_size to 64GB, checkpoint_timeout to 60min, and aggressive bgwriter
+// pacing while keeping the size10 container memory footprint (140Gi / 35GB
+// shared_buffers). When highMem is true (a dedicated >= 160 vCPU / >= 1 TiB
+// node such as c3d-highmem-180), it additionally raises shared_buffers to
+// 512GB, effective_cache_size to 800GB, maintenance_work_mem to 16GB,
+// max_wal_size to 192GB, the data PVC to 1000Gi, and the StatefulSet container
+// to 160 vCPU / 1000Gi RAM.
+func applyPostgresSize100Overrides(objs []*unstructured.Unstructured, highMem bool) error {
+	var configMap, statefulSet *unstructured.Unstructured
 	for _, obj := range objs {
-		if obj.GetNamespace() != NamespaceAteSystem || obj.GetKind() != "ConfigMap" || obj.GetName() != "postgres-config" {
+		if obj.GetNamespace() != NamespaceAteSystem {
 			continue
 		}
-		conf, _, err := unstructured.NestedString(obj.Object, "data", "postgresql.conf")
-		if err != nil || conf == "" {
-			return fmt.Errorf("%s carries no postgresql.conf to resize for size100", kube.Describe(obj))
+		switch {
+		case obj.GetKind() == "ConfigMap" && obj.GetName() == "postgres-config":
+			configMap = obj
+		case obj.GetKind() == "StatefulSet" && obj.GetName() == "postgres":
+			statefulSet = obj
 		}
-		conf = setPostgresConfParam(conf, "max_connections", "2000")
-		conf = setPostgresConfParam(conf, "max_wal_size", "32GB")
-		return unstructured.SetNestedField(obj.Object, conf, "data", "postgresql.conf")
 	}
-	return fmt.Errorf("the postgres manifest has no configmap/postgres-config to resize for size100")
+	if configMap == nil {
+		return fmt.Errorf("the postgres manifest has no configmap/postgres-config to resize for size100")
+	}
+	conf, _, err := unstructured.NestedString(configMap.Object, "data", "postgresql.conf")
+	if err != nil || conf == "" {
+		return fmt.Errorf("%s carries no postgresql.conf to resize for size100", kube.Describe(configMap))
+	}
+	conf = setPostgresConfParam(conf, "max_connections", "2000")
+	conf = setPostgresConfParam(conf, "checkpoint_timeout", "60min")
+	conf = setPostgresConfParam(conf, "bgwriter_delay", "10ms")
+	conf = setPostgresConfParam(conf, "bgwriter_lru_maxpages", "1000")
+	conf = setPostgresConfParam(conf, "bgwriter_lru_multiplier", "4.0")
+	if highMem {
+		conf = setPostgresConfParam(conf, "shared_buffers", "512GB")
+		conf = setPostgresConfParam(conf, "effective_cache_size", "800GB")
+		conf = setPostgresConfParam(conf, "maintenance_work_mem", "16GB")
+		conf = setPostgresConfParam(conf, "max_wal_size", "192GB")
+	} else {
+		conf = setPostgresConfParam(conf, "max_wal_size", "64GB")
+	}
+	if err := unstructured.SetNestedField(configMap.Object, conf, "data", "postgresql.conf"); err != nil {
+		return err
+	}
+	if !highMem {
+		return nil
+	}
+	if statefulSet == nil {
+		return fmt.Errorf("the postgres manifest has no statefulset/postgres to resize for size100")
+	}
+	if claims, found, err := unstructured.NestedSlice(statefulSet.Object, "spec", "volumeClaimTemplates"); err == nil && found {
+		for i, c := range claims {
+			claim, ok := c.(map[string]any)
+			if !ok {
+				continue
+			}
+			if name, _, _ := unstructured.NestedString(claim, "metadata", "name"); name == "data" {
+				if err := unstructured.SetNestedField(claim, size100PostgresStorage, "spec", "resources", "requests", "storage"); err != nil {
+					return fmt.Errorf("while setting size100 storage on %s: %w", kube.Describe(statefulSet), err)
+				}
+				claims[i] = claim
+				if err := unstructured.SetNestedSlice(statefulSet.Object, claims, "spec", "volumeClaimTemplates"); err != nil {
+					return fmt.Errorf("while updating volumeClaimTemplates on %s: %w", kube.Describe(statefulSet), err)
+				}
+				break
+			}
+		}
+	}
+	containers, found, err := unstructured.NestedSlice(statefulSet.Object, "spec", "template", "spec", "containers")
+	if err != nil || !found || len(containers) == 0 {
+		return fmt.Errorf("%s has no containers to resize for size100", kube.Describe(statefulSet))
+	}
+	container, ok := containers[0].(map[string]any)
+	if !ok {
+		return fmt.Errorf("%s: container 0 is not an object", kube.Describe(statefulSet))
+	}
+	for _, field := range []struct {
+		path  []string
+		value string
+	}{
+		{[]string{"resources", "requests", "cpu"}, size100PostgresCPURequest},
+		{[]string{"resources", "requests", "memory"}, size100PostgresMemory},
+		{[]string{"resources", "limits", "memory"}, size100PostgresMemory},
+	} {
+		if err := unstructured.SetNestedField(container, field.value, field.path...); err != nil {
+			return fmt.Errorf("while setting %v on %s: %w", field.path, kube.Describe(statefulSet), err)
+		}
+	}
+	containers[0] = container
+	return unstructured.SetNestedSlice(statefulSet.Object, containers, "spec", "template", "spec", "containers")
 }
 
 // DeployPostgres deploys the experimental single-replica PostgreSQL
