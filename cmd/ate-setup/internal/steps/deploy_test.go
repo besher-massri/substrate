@@ -983,6 +983,9 @@ func TestApplyWorkloadScaleOverrides(t *testing.T) {
 	if got := ateletSpec["terminationGracePeriodSeconds"]; got != int64(330) && got != float64(330) {
 		t.Errorf("size100 atelet terminationGracePeriodSeconds = %v (%T), want manifest default 330", got, got)
 	}
+	if maxUnavail, _, _ := unstructured.NestedString(ateletDS.Object, "spec", "updateStrategy", "rollingUpdate", "maxUnavailable"); maxUnavail != "10%" {
+		t.Errorf("size100 atelet updateStrategy.rollingUpdate.maxUnavailable = %q, want 10%%", maxUnavail)
+	}
 }
 
 func TestApplyWorkloadEnvOverrides(t *testing.T) {

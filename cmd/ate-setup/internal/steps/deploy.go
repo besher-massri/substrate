@@ -982,6 +982,10 @@ func applyWorkloadScaleOverrides(objs []*unstructured.Unstructured, size100, fak
 			})
 
 		case kind == "DaemonSet" && name == "atelet":
+			// Default RollingUpdate maxUnavailable=1 takes >40 minutes across
+			// 300+ nodes; roll 10% in parallel under size100.
+			_ = unstructured.SetNestedField(obj.Object, "RollingUpdate", "spec", "updateStrategy", "type")
+			_ = unstructured.SetNestedField(obj.Object, "10%", "spec", "updateStrategy", "rollingUpdate", "maxUnavailable")
 			if fakeDataPlane {
 				mutatePodContainers(obj, func(cname string, c map[string]any) {
 					if cname == "atelet" {
